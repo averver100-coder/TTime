@@ -21,6 +21,7 @@ import {
   WifiOff
 } from 'lucide-react';
 import { PWAInstallButton } from '../components/PWAInstallButton';
+import { AppShareButton, ShareFallbackSheet, useAppShare } from '../components/AppShareButton';
 import { SchoolLogo } from '../components/SchoolLogo';
 import { TodayGateDuty } from '../components/TodayGateDuty';
 import { TodayLunchDuty } from '../components/TodayLunchDuty';
@@ -29,6 +30,7 @@ import { ClassTimetableCard } from '../components/ClassTimetableCard';
 import { BookmarkSection } from '../components/BookmarkSection';
 import { TodayScheduleNotificationToast } from '../components/TodayScheduleNotificationToast';
 import { useBookmarks } from '../hooks/useBookmarks';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 import { fetchTeachers, getDefaultTeachers, fetchClassTimetables, getDefaultClassTimetables } from '../lib/store';
 import { usePushPopupConfig } from '../lib/pushConfigStore';
 import { getKSTDate } from '../lib/gateDutyStore';
@@ -74,6 +76,24 @@ export const Home: React.FC = () => {
   const [isNotificationCenterOpen, setIsNotificationCenterOpen] = useState(false);
   // Admin-controlled push popup configuration
   const { showPushPopup, loading: isPushConfigLoading } = usePushPopupConfig();
+  const { isInstalled } = usePWAInstall();
+
+  const {
+    shareTitle,
+    shareUrl,
+    isFallbackOpen: isShareSheetOpen,
+    copied: isShareCopied,
+    triggerShare,
+    handleCopyLink,
+    closeFallback: closeShareSheet,
+  } = useAppShare({
+    title: '쌤타임 - 실시간 수업시간표 조회 시스템',
+    text: selectedTeacher
+      ? `${selectedTeacher.name} 선생님 실시간 수업시간표 · 쌤타임`
+      : selectedClass
+      ? `${selectedClass.grade}학년 ${selectedClass.classNum}반 실시간 수업시간표 · 쌤타임`
+      : '상일미디어고등학교 실시간 수업시간표 조회 시스템',
+  });
 
   // Auto show today's schedule notification on app startup ONLY if enabled by admin
   useEffect(() => {
@@ -1103,6 +1123,11 @@ export const Home: React.FC = () => {
                 <span>홈으로</span>
               </button>
             )}
+            <AppShareButton
+              onClick={triggerShare}
+              variant="header"
+              className={isInstalled ? '' : 'hidden sm:inline-flex'}
+            />
             <PWAInstallButton />
           </div>
         </div>
@@ -1131,6 +1156,14 @@ export const Home: React.FC = () => {
             </span>
           )}
 
+          {!isInstalled && (
+            <AppShareButton
+              onClick={triggerShare}
+              variant="ticker"
+              className="sm:hidden"
+            />
+          )}
+
           {showPushPopup && (
             <button
               type="button"
@@ -1155,6 +1188,16 @@ export const Home: React.FC = () => {
         onClose={() => setIsTodayNotificationOpen(false)}
         onSelectTeacher={handleSelectTeacherByName}
         onSelectClass={handleSelectClassByCode}
+      />
+
+      {/* Fallback Link Share Sheet (when native Web Share API is unavailable) */}
+      <ShareFallbackSheet
+        isOpen={isShareSheetOpen}
+        onClose={closeShareSheet}
+        title={shareTitle}
+        url={shareUrl}
+        copied={isShareCopied}
+        onCopy={handleCopyLink}
       />
 
       {/* Toast Alert */}

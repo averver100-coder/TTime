@@ -325,7 +325,7 @@ export default defineConfig(async ({ command }) => {
           theme_color: '#0f2347',
           background_color: '#0f2347',
           display: 'standalone',
-          display_override: ['fullscreen', 'standalone', 'window-controls-overlay'],
+          display_override: ['standalone', 'window-controls-overlay'],
           orientation: 'any',
           start_url: '/',
           scope: '/',
