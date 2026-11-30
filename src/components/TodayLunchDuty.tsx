@@ -15,7 +15,7 @@ import {
   Sparkles
 } from 'lucide-react';
 import { LunchDutyDay, LunchDutyMonthRecord } from '../types/lunchDuty';
-import { fetchLunchDutyMonth } from '../lib/lunchDutyStore';
+import { fetchLunchDutyMonth, getCachedLunchDutyMonth } from '../lib/lunchDutyStore';
 import { getKSTDate } from '../lib/gateDutyStore';
 import { Teacher } from '../lib/timetableUtils';
 
@@ -48,15 +48,22 @@ export const TodayLunchDuty: React.FC<TodayLunchDutyProps> = ({
     }
   };
 
-  const [dutyRecord, setDutyRecord] = useState<LunchDutyMonthRecord | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const initialYearMonth = (selectedDate || kstToday.dateStr).slice(0, 7);
+  const [dutyRecord, setDutyRecord] = useState<LunchDutyMonthRecord | null>(() => {
+    return getCachedLunchDutyMonth(initialYearMonth);
+  });
+  const [loading, setLoading] = useState<boolean>(() => {
+    return !getCachedLunchDutyMonth(initialYearMonth);
+  });
   const [showFullSchedule, setShowFullSchedule] = useState<boolean>(false);
 
   // Month navigation state for the full schedule table
   const [tableYearMonth, setTableYearMonth] = useState<string>(() => {
-    return (selectedDate || kstToday.dateStr).slice(0, 7);
+    return initialYearMonth;
   });
-  const [tableDutyRecord, setTableDutyRecord] = useState<LunchDutyMonthRecord | null>(null);
+  const [tableDutyRecord, setTableDutyRecord] = useState<LunchDutyMonthRecord | null>(() => {
+    return getCachedLunchDutyMonth(initialYearMonth);
+  });
   const [tableLoading, setTableLoading] = useState<boolean>(false);
 
   // Compute targeted date info
@@ -102,13 +109,20 @@ export const TodayLunchDuty: React.FC<TodayLunchDutyProps> = ({
     setTableYearMonth(targetedDateInfo.yearMonth);
   }, [targetedDateInfo.yearMonth]);
 
-  // Load duty schedule for the targeted month
+  // Load duty schedule for the targeted month (with SWR instant cache render)
   useEffect(() => {
     let isMounted = true;
     const ym = targetedDateInfo.yearMonth;
+    const cached = getCachedLunchDutyMonth(ym);
+
+    if (cached) {
+      setDutyRecord(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
 
     const loadData = async () => {
-      setLoading(true);
       try {
         const record = await fetchLunchDutyMonth(ym);
         if (isMounted) {
@@ -128,16 +142,34 @@ export const TodayLunchDuty: React.FC<TodayLunchDutyProps> = ({
     };
   }, [targetedDateInfo.yearMonth]);
 
-  // Load duty schedule for the table month if different from dutyRecord
+  // Load duty schedule for the table month only when accordion is open,
+  // guaranteeing setTableLoading(false) on all early-exit paths
   useEffect(() => {
     let isMounted = true;
-    if (dutyRecord && dutyRecord.yearMonth === tableYearMonth) {
-      setTableDutyRecord(dutyRecord);
+
+    if (!showFullSchedule) {
+      if (dutyRecord && dutyRecord.yearMonth === tableYearMonth) {
+        setTableDutyRecord(dutyRecord);
+      }
+      setTableLoading(false);
       return;
     }
 
-    const loadTableData = async () => {
+    if (dutyRecord && dutyRecord.yearMonth === tableYearMonth) {
+      setTableDutyRecord(dutyRecord);
+      setTableLoading(false);
+      return;
+    }
+
+    const cached = getCachedLunchDutyMonth(tableYearMonth);
+    if (cached) {
+      setTableDutyRecord(cached);
+      setTableLoading(false);
+    } else {
       setTableLoading(true);
+    }
+
+    const loadTableData = async () => {
       try {
         const record = await fetchLunchDutyMonth(tableYearMonth);
         if (isMounted) {
@@ -155,7 +187,7 @@ export const TodayLunchDuty: React.FC<TodayLunchDutyProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [tableYearMonth, dutyRecord]);
+  }, [showFullSchedule, tableYearMonth, dutyRecord]);
 
   // Shift day by +/- N days
   const shiftDay = (days: number) => {

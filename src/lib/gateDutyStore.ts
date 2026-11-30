@@ -77,99 +77,197 @@ export function getDefaultGateDuties(): GateDutyMonthRecord {
   return defaultDutyData as GateDutyMonthRecord;
 }
 
+const GATE_CACHE_TTL_MS = 5 * 60 * 1000; // 5분 메모리 캐시 TTL
+
+interface CachedGateRecord {
+  record: GateDutyMonthRecord;
+  cachedAt: number; // 0 = localStorage/default에서 복원된 stale 캐시(백그라운드 재검증 필요)
+}
+
+const gateMemoryCache = new Map<string, CachedGateRecord>();
+const gateInFlightRequests = new Map<string, Promise<GateDutyMonthRecord>>();
+
+function getGateCacheKey(yearMonth: string): string {
+  return `ssamtime_swr_gate_${yearMonth}`;
+}
+
+function getLegacyGateCacheKey(yearMonth: string): string {
+  return `gateDuty_${yearMonth}`;
+}
+
+function readGateLocalCache(yearMonth: string): GateDutyMonthRecord | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw =
+      localStorage.getItem(getGateCacheKey(yearMonth)) ||
+      localStorage.getItem(getLegacyGateCacheKey(yearMonth));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.duties)) {
+      return parsed as GateDutyMonthRecord;
+    }
+  } catch (e) {
+    console.warn('Failed reading gate duty cache:', e);
+  }
+  return null;
+}
+
+function writeGateCache(yearMonth: string, record: GateDutyMonthRecord, cachedAt: number): void {
+  gateMemoryCache.set(yearMonth, { record, cachedAt });
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(getGateCacheKey(yearMonth), JSON.stringify(record));
+  } catch (e) {
+    console.warn('Failed writing gate duty SWR cache:', e);
+  }
+}
+
+/**
+ * Synchronously retrieve cached Gate Duties (memory -> localStorage -> bundled default)
+ * for instant SWR rendering without waiting for network roundtrips.
+ */
+export function getCachedGateDutyMonth(targetYearMonth?: string): GateDutyMonthRecord | null {
+  const kst = getKSTDate();
+  const yearMonth = targetYearMonth || kst.yearMonth;
+
+  const mem = gateMemoryCache.get(yearMonth);
+  if (mem) {
+    return mem.record;
+  }
+
+  const stored = readGateLocalCache(yearMonth);
+  if (stored) {
+    gateMemoryCache.set(yearMonth, { record: stored, cachedAt: 0 });
+    return stored;
+  }
+
+  if (defaultDutyData && defaultDutyData.yearMonth === yearMonth) {
+    return JSON.parse(JSON.stringify(defaultDutyData)) as GateDutyMonthRecord;
+  }
+
+  return null;
+}
+
 /**
  * Fetch Gate Duties for a specific year-month (e.g. "2026-09")
+ * Uses unified SWR cache, in-flight deduplication, parallel API/Firestore lookup,
+ * and safe timeout cleanup without unhandled promise rejections.
  */
 export async function fetchGateDutyMonth(targetYearMonth?: string): Promise<GateDutyMonthRecord> {
   const kst = getKSTDate();
   const yearMonth = targetYearMonth || kst.yearMonth;
-  let record: GateDutyMonthRecord | null = null;
-  const cacheKey = `ssamtime_swr_gate_${yearMonth}`;
 
-  // 1. If matching default bundled data, start with it
-  if (defaultDutyData && defaultDutyData.yearMonth === yearMonth) {
-    record = JSON.parse(JSON.stringify(defaultDutyData));
+  // 1. Return immediately if fresh in-memory cache exists
+  const mem = gateMemoryCache.get(yearMonth);
+  if (mem && mem.cachedAt > 0 && Date.now() - mem.cachedAt < GATE_CACHE_TTL_MS) {
+    return mem.record;
   }
 
-  // 2. Read from localStorage SWR cache for instant offline rendering in dead zones
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem(cacheKey);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (parsed && Array.isArray(parsed.duties)) {
-          record = parsed;
+  // 2. Deduplicate concurrent requests for the same yearMonth
+  const existingRequest = gateInFlightRequests.get(yearMonth);
+  if (existingRequest) {
+    return existingRequest;
+  }
+
+  const requestPromise = (async (): Promise<GateDutyMonthRecord> => {
+    let record: GateDutyMonthRecord | null = getCachedGateDutyMonth(yearMonth);
+
+    // 3. Query local Express API and Firestore in parallel
+    const apiTask = (async (): Promise<GateDutyMonthRecord | null> => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const apiTimeoutId = setTimeout(() => controller?.abort(), 2000);
+      try {
+        const res = await fetch(`/api/gate-duties?month=${encodeURIComponent(yearMonth)}`, {
+          signal: controller?.signal,
+        }).catch(() => null);
+        if (res && res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && Array.isArray(data.duties) && data.duties.length > 0) {
+            return data as GateDutyMonthRecord;
+          }
         }
+      } catch (err) {
+        console.warn('Failed to fetch gate duties from local API (offline / shadow zone):', err);
+      } finally {
+        clearTimeout(apiTimeoutId);
       }
-    } catch (e) {
-      console.warn('Failed reading gate duty cache:', e);
-    }
-  }
+      return null;
+    })();
 
-  // 3. Check local API with abort timeout
-  try {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId = setTimeout(() => controller?.abort(), 2000);
-    const res = await fetch(`/api/gate-duties?month=${encodeURIComponent(yearMonth)}`, { signal: controller?.signal }).catch(() => null);
-    clearTimeout(timeoutId);
-    if (res && res.ok) {
-      const data = await res.json().catch(() => null);
-      if (data && Array.isArray(data.duties) && data.duties.length > 0) {
-        record = data;
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to fetch gate duties from local API (offline / shadow zone):', err);
-  }
+    const firestoreTask = (async (): Promise<GateDutyMonthRecord | null> => {
+      let fsTimeoutId: ReturnType<typeof setTimeout> | null = null;
+      const firestorePromise = (async (): Promise<GateDutyMonthRecord | null> => {
+        const docRef = doc(db, 'gateDuties', yearMonth);
+        const snap = await getDoc(docRef);
+        if (snap.exists()) {
+          const cloudData = snap.data() as GateDutyMonthRecord;
+          if (cloudData && Array.isArray(cloudData.duties)) {
+            return cloudData;
+          }
+        }
+        return null;
+      })();
 
-  // 4. Check Firestore for authoritative cloud record with timeout
-  try {
-    const firestorePromise = (async () => {
-      const docRef = doc(db, 'gateDuties', yearMonth);
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        const cloudData = snap.data() as GateDutyMonthRecord;
-        if (cloudData && Array.isArray(cloudData.duties)) {
-          record = cloudData;
+      // Swallow late rejections if timeout wins the race (prevents unhandled rejection)
+      firestorePromise.catch(() => {});
+
+      const timeoutPromise = new Promise<null>((_, reject) => {
+        fsTimeoutId = setTimeout(() => reject(new Error('Firestore timeout')), 2500);
+      });
+
+      try {
+        return await Promise.race([firestorePromise, timeoutPromise]);
+      } catch (err) {
+        console.warn('Failed to fetch gate duties from Firestore (serving cached SWR state):', err);
+        return null;
+      } finally {
+        if (fsTimeoutId !== null) {
+          clearTimeout(fsTimeoutId);
         }
       }
     })();
 
-    const timeoutPromise = new Promise((_, reject) => 
-      setTimeout(() => reject(new Error('Firestore timeout')), 2500)
-    );
+    const [apiRecord, cloudRecord] = await Promise.all([apiTask, firestoreTask]);
 
-    await Promise.race([firestorePromise, timeoutPromise]);
-  } catch (err) {
-    console.warn('Failed to fetch gate duties from Firestore (serving cached SWR state):', err);
-  }
-
-  // Fallback if nothing found
-  if (!record) {
-    if (defaultDutyData && defaultDutyData.yearMonth === yearMonth) {
-      return defaultDutyData as GateDutyMonthRecord;
+    // Preserve exact priority: default/cache < local API < authoritative Firestore
+    if (apiRecord) {
+      record = apiRecord;
     }
-    const [y, m] = yearMonth.split('-').map(Number);
-    record = {
-      yearMonth,
-      year: y || kst.year,
-      month: m || kst.month,
-      title: `${y || kst.year}년 ${m || kst.month}월 교문지도`,
-      updatedAt: new Date().toISOString(),
-      duties: [],
-    };
-  }
+    if (cloudRecord) {
+      record = cloudRecord;
+    }
 
-  // Save to SWR localStorage cache
-  if (typeof window !== 'undefined' && record) {
-    try {
-      localStorage.setItem(cacheKey, JSON.stringify(record));
-    } catch (e) {
-      console.warn('Failed writing gate duty SWR cache:', e);
+    // Fallback if nothing found
+    if (!record) {
+      if (defaultDutyData && defaultDutyData.yearMonth === yearMonth) {
+        record = JSON.parse(JSON.stringify(defaultDutyData)) as GateDutyMonthRecord;
+      } else {
+        const [y, m] = yearMonth.split('-').map(Number);
+        record = {
+          yearMonth,
+          year: y || kst.year,
+          month: m || kst.month,
+          title: `${y || kst.year}년 ${m || kst.month}월 교문지도`,
+          updatedAt: new Date().toISOString(),
+          duties: [],
+        };
+      }
+    }
+
+    // Save to unified memory + localStorage SWR cache
+    writeGateCache(yearMonth, record, Date.now());
+    return record;
+  })();
+
+  gateInFlightRequests.set(yearMonth, requestPromise);
+
+  try {
+    return await requestPromise;
+  } finally {
+    if (gateInFlightRequests.get(yearMonth) === requestPromise) {
+      gateInFlightRequests.delete(yearMonth);
     }
   }
-
-  return record;
 }
 
 /**
@@ -197,10 +295,8 @@ export async function saveGateDutyMonth(record: GateDutyMonthRecord): Promise<vo
     console.error('Failed to save gate duty to Firestore:', err);
   }
 
-  // 3. Cache in LocalStorage
-  try {
-    localStorage.setItem(`gateDuty_${record.yearMonth}`, JSON.stringify(record));
-  } catch {}
+  // 3. Update unified memory + localStorage SWR cache immediately
+  writeGateCache(record.yearMonth, record, Date.now());
 
   triggerAutoBackup(`교문지도 일정 수정 (${record.yearMonth})`);
 }

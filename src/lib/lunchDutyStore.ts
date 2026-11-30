@@ -10,95 +10,197 @@ export function getDefaultLunchDuties(): LunchDutyMonthRecord {
   return defaultLunchData as LunchDutyMonthRecord;
 }
 
+const LUNCH_CACHE_TTL_MS = 5 * 60 * 1000; // 5분 메모리 캐시 TTL
+
+interface CachedLunchRecord {
+  record: LunchDutyMonthRecord;
+  cachedAt: number; // 0 = localStorage/default에서 복원된 stale 캐시(백그라운드 재검증 필요)
+}
+
+const lunchMemoryCache = new Map<string, CachedLunchRecord>();
+const lunchInFlightRequests = new Map<string, Promise<LunchDutyMonthRecord>>();
+
+function getLunchCacheKey(yearMonth: string): string {
+  return `ssamtime_swr_lunch_${yearMonth}`;
+}
+
+function getLegacyLunchCacheKey(yearMonth: string): string {
+  return `lunchDuty_${yearMonth}`;
+}
+
+function readLunchLocalCache(yearMonth: string): LunchDutyMonthRecord | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw =
+      localStorage.getItem(getLunchCacheKey(yearMonth)) ||
+      localStorage.getItem(getLegacyLunchCacheKey(yearMonth));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.duties)) {
+      return parsed as LunchDutyMonthRecord;
+    }
+  } catch {
+    // Ignore storage/parse errors
+  }
+  return null;
+}
+
+function writeLunchCache(yearMonth: string, record: LunchDutyMonthRecord, cachedAt: number): void {
+  lunchMemoryCache.set(yearMonth, { record, cachedAt });
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(getLunchCacheKey(yearMonth), JSON.stringify(record));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/**
+ * Synchronously retrieve cached Lunch Duties (memory -> localStorage -> bundled default)
+ * for instant SWR rendering without waiting for network roundtrips.
+ */
+export function getCachedLunchDutyMonth(targetYearMonth?: string): LunchDutyMonthRecord | null {
+  const kst = getKSTDate();
+  const yearMonth = targetYearMonth || kst.yearMonth;
+
+  const mem = lunchMemoryCache.get(yearMonth);
+  if (mem) {
+    return mem.record;
+  }
+
+  const stored = readLunchLocalCache(yearMonth);
+  if (stored) {
+    lunchMemoryCache.set(yearMonth, { record: stored, cachedAt: 0 });
+    return stored;
+  }
+
+  if (defaultLunchData && defaultLunchData.yearMonth === yearMonth) {
+    return JSON.parse(JSON.stringify(defaultLunchData)) as LunchDutyMonthRecord;
+  }
+
+  return null;
+}
+
 /**
  * Fetch Lunch Duties for a specific year-month (e.g. "2026-09")
+ * Uses unified SWR cache, in-flight deduplication, parallel API/Firestore lookup,
+ * and safe timeout cleanup without unhandled promise rejections.
  */
 export async function fetchLunchDutyMonth(targetYearMonth?: string): Promise<LunchDutyMonthRecord> {
   const kst = getKSTDate();
   const yearMonth = targetYearMonth || kst.yearMonth;
-  let record: LunchDutyMonthRecord | null = null;
-  const cacheKey = `ssamtime_swr_lunch_${yearMonth}`;
 
-  // 1. If matching default bundled data, start with it
-  if (defaultLunchData && defaultLunchData.yearMonth === yearMonth) {
-    record = JSON.parse(JSON.stringify(defaultLunchData));
+  // 1. Return immediately if fresh in-memory cache exists
+  const mem = lunchMemoryCache.get(yearMonth);
+  if (mem && mem.cachedAt > 0 && Date.now() - mem.cachedAt < LUNCH_CACHE_TTL_MS) {
+    return mem.record;
   }
 
-  // 2. Read from localStorage SWR cache for instant offline rendering
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem(cacheKey) || localStorage.getItem(`lunchDuty_${yearMonth}`);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (parsed && Array.isArray(parsed.duties)) {
-          record = parsed;
+  // 2. Deduplicate concurrent requests for the same yearMonth
+  const existingRequest = lunchInFlightRequests.get(yearMonth);
+  if (existingRequest) {
+    return existingRequest;
+  }
+
+  const requestPromise = (async (): Promise<LunchDutyMonthRecord> => {
+    let record: LunchDutyMonthRecord | null = getCachedLunchDutyMonth(yearMonth);
+
+    // 3. Query local Express API and Firestore in parallel (cuts max blocking time in half)
+    const apiTask = (async (): Promise<LunchDutyMonthRecord | null> => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const apiTimeoutId = setTimeout(() => controller?.abort(), 2000);
+      try {
+        const res = await fetch(`/api/lunch-duties?month=${encodeURIComponent(yearMonth)}`, {
+          signal: controller?.signal,
+        }).catch(() => null);
+        if (res && res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && Array.isArray(data.duties) && data.duties.length > 0) {
+            return data as LunchDutyMonthRecord;
+          }
         }
+      } catch (err) {
+        console.warn('Failed to fetch lunch duties from local API (offline / shadow zone):', err);
+      } finally {
+        clearTimeout(apiTimeoutId);
       }
-    } catch {}
-  }
+      return null;
+    })();
 
-  // 3. Check local Express API with abort timeout
-  try {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId = setTimeout(() => controller?.abort(), 2000);
-    const res = await fetch(`/api/lunch-duties?month=${encodeURIComponent(yearMonth)}`, { signal: controller?.signal }).catch(() => null);
-    clearTimeout(timeoutId);
-    if (res && res.ok) {
-      const data = await res.json().catch(() => null);
-      if (data && Array.isArray(data.duties) && data.duties.length > 0) {
-        record = data;
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to fetch lunch duties from local API (offline / shadow zone):', err);
-  }
+    const firestoreTask = (async (): Promise<LunchDutyMonthRecord | null> => {
+      let fsTimeoutId: ReturnType<typeof setTimeout> | null = null;
+      const firestorePromise = (async (): Promise<LunchDutyMonthRecord | null> => {
+        const docRef = doc(db, 'lunchDuties', yearMonth);
+        const snap = await getDoc(docRef);
+        if (snap.exists()) {
+          const cloudData = snap.data() as LunchDutyMonthRecord;
+          if (cloudData && Array.isArray(cloudData.duties)) {
+            return cloudData;
+          }
+        }
+        return null;
+      })();
 
-  // 4. Check Firestore for authoritative cloud record with timeout
-  try {
-    const firestorePromise = (async () => {
-      const docRef = doc(db, 'lunchDuties', yearMonth);
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        const cloudData = snap.data() as LunchDutyMonthRecord;
-        if (cloudData && Array.isArray(cloudData.duties)) {
-          record = cloudData;
+      // Swallow late rejections if timeout wins the race (prevents unhandled rejection)
+      firestorePromise.catch(() => {});
+
+      const timeoutPromise = new Promise<null>((_, reject) => {
+        fsTimeoutId = setTimeout(() => reject(new Error('Firestore timeout')), 2500);
+      });
+
+      try {
+        return await Promise.race([firestorePromise, timeoutPromise]);
+      } catch (err) {
+        console.warn('Failed to fetch lunch duties from Firestore (serving cached SWR state):', err);
+        return null;
+      } finally {
+        if (fsTimeoutId !== null) {
+          clearTimeout(fsTimeoutId);
         }
       }
     })();
 
-    const timeoutPromise = new Promise((_, reject) => 
-      setTimeout(() => reject(new Error('Firestore timeout')), 2500)
-    );
+    const [apiRecord, cloudRecord] = await Promise.all([apiTask, firestoreTask]);
 
-    await Promise.race([firestorePromise, timeoutPromise]);
-  } catch (err) {
-    console.warn('Failed to fetch lunch duties from Firestore (serving cached SWR state):', err);
-  }
-
-  // Fallback if nothing found
-  if (!record) {
-    if (defaultLunchData && defaultLunchData.yearMonth === yearMonth) {
-      return defaultLunchData as LunchDutyMonthRecord;
+    // Preserve exact priority: default/cache < local API < authoritative Firestore
+    if (apiRecord) {
+      record = apiRecord;
     }
-    const [y, m] = yearMonth.split('-').map(Number);
-    record = {
-      yearMonth,
-      year: y || kst.year,
-      month: m || kst.month,
-      title: `${y || kst.year}년 ${m || kst.month}월 급식감독`,
-      updatedAt: new Date().toISOString(),
-      duties: [],
-    };
-  }
+    if (cloudRecord) {
+      record = cloudRecord;
+    }
 
-  // Save to SWR localStorage cache
-  if (typeof window !== 'undefined' && record) {
-    try {
-      localStorage.setItem(cacheKey, JSON.stringify(record));
-    } catch {}
-  }
+    // Fallback if nothing found
+    if (!record) {
+      if (defaultLunchData && defaultLunchData.yearMonth === yearMonth) {
+        record = JSON.parse(JSON.stringify(defaultLunchData)) as LunchDutyMonthRecord;
+      } else {
+        const [y, m] = yearMonth.split('-').map(Number);
+        record = {
+          yearMonth,
+          year: y || kst.year,
+          month: m || kst.month,
+          title: `${y || kst.year}년 ${m || kst.month}월 급식감독`,
+          updatedAt: new Date().toISOString(),
+          duties: [],
+        };
+      }
+    }
 
-  return record;
+    // Save to unified memory + localStorage SWR cache
+    writeLunchCache(yearMonth, record, Date.now());
+    return record;
+  })();
+
+  lunchInFlightRequests.set(yearMonth, requestPromise);
+
+  try {
+    return await requestPromise;
+  } finally {
+    if (lunchInFlightRequests.get(yearMonth) === requestPromise) {
+      lunchInFlightRequests.delete(yearMonth);
+    }
+  }
 }
 
 /**
@@ -126,10 +228,8 @@ export async function saveLunchDutyMonth(record: LunchDutyMonthRecord): Promise<
     console.error('Failed to save lunch duty to Firestore:', err);
   }
 
-  // 3. Cache in LocalStorage
-  try {
-    localStorage.setItem(`lunchDuty_${record.yearMonth}`, JSON.stringify(record));
-  } catch {}
+  // 3. Update unified memory + localStorage SWR cache immediately
+  writeLunchCache(record.yearMonth, record, Date.now());
 
   triggerAutoBackup(`급식감독 일정 수정 (${record.yearMonth})`);
 }
