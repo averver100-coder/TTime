@@ -67,26 +67,28 @@ function aistudioMediaPlugin(): Plugin {
 }
 // LINT.ThenChange(//depot/google3/java/com/google/alkali/boq/makersuite/applet_dev_service/templates/initializers/react_theme/vite.config.ts:aistudio_media_plugin)
 
-// Calculate current KST (UTC+9) date string (YYYY.MM.DD) at build/compile time
-const getKSTDateString = (): string => {
-  if (process.env.VITE_APP_BUILD_DATE && /^\d{4}\.\d{2}\.\d{2}$/.test(process.env.VITE_APP_BUILD_DATE)) {
-    return process.env.VITE_APP_BUILD_DATE;
-  }
+// Calculate current KST (UTC+9) date & time string (VYYYY.MM.DD.HHmm) at build/compile time
+const getKSTDateTimeString = (): string => {
   const now = new Date();
   const kstFormatter = new Intl.DateTimeFormat('ko-KR', {
     timeZone: 'Asia/Seoul',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
   });
   const parts = kstFormatter.formatToParts(now);
-  let year = '2026', month = '11', day = '14';
+  let year = '2026', month = '12', day = '05', hour = '04', minute = '03';
   for (const p of parts) {
     if (p.type === 'year') year = p.value;
     if (p.type === 'month') month = p.value;
     if (p.type === 'day') day = p.value;
+    if (p.type === 'hour') hour = p.value.padStart(2, '0');
+    if (p.type === 'minute') minute = p.value.padStart(2, '0');
   }
-  return `${year}.${month}.${day}`;
+  return `V${year}.${month}.${day}.${hour}${minute}`;
 };
 
 interface VersionFileInfo {
@@ -224,65 +226,16 @@ const ensureVersionFile = async (isBuild: boolean): Promise<VersionFileInfo> => 
     fs.mkdirSync(publicDir, { recursive: true });
   }
   const versionFilePath = path.resolve(publicDir, 'version.json');
-  const dateStr = getKSTDateString();
+  const versionStr = getKSTDateTimeString(); // V2026.12.05.0403
+  const releaseDate = versionStr.slice(1, 11); // "2026.12.05"
   const sourceHash = computeSourceHash();
-
-  let localRaw: Partial<VersionFileInfo> | null = null;
-  if (fs.existsSync(versionFilePath)) {
-    try {
-      localRaw = JSON.parse(fs.readFileSync(versionFilePath, 'utf-8'));
-    } catch {
-      localRaw = null;
-    }
-  }
-
-  // Also check Firestore remote versionCounter so clean Cloud Build deploys never reset to .01
-  const remoteRaw = await fetchRemoteVersionCounter();
-
-  const evaluateCandidate = (raw: Partial<VersionFileInfo> | null): VersionFileInfo | null => {
-    if (!raw) return null;
-    const parsed = parseVersionMetadata(raw.version, raw.releaseDate, raw.patch);
-    if (!parsed || parsed.releaseDate !== dateStr || parsed.patch < 1) return null;
-    const padded = String(parsed.patch).padStart(2, '0');
-    return {
-      version: `V${dateStr}.${padded}`,
-      releaseDate: dateStr,
-      patch: parsed.patch,
-      buildId: String(raw.buildId || `V${dateStr}.${padded}-${sourceHash.slice(0, 8)}`),
-      buildTime: String(raw.buildTime || new Date().toISOString()),
-      sourceHash: String(raw.sourceHash || ''),
-    };
-  };
-
-  const todayCandidates = [evaluateCandidate(localRaw), evaluateCandidate(remoteRaw)].filter(
-    (c): c is VersionFileInfo => Boolean(c)
-  );
-  todayCandidates.sort((a, b) => b.patch - a.patch);
-  const highestToday = todayCandidates[0] || null;
-
-  // Reuse highest same-day candidate if sourceHash matches identically across Dev & Cloud Build
-  if (highestToday && highestToday.sourceHash === sourceHash) {
-    try {
-      fs.writeFileSync(versionFilePath, JSON.stringify(highestToday, null, 2) + '\n', 'utf-8');
-    } catch {}
-    if (!remoteRaw || (remoteRaw.version !== highestToday.version || remoteRaw.sourceHash !== sourceHash)) {
-      await saveRemoteVersionCounter(highestToday);
-    }
-    return highestToday;
-  }
-
-  // Source code changed OR new KST date:
-  // If same KST day -> increment highest patch + 1; if new KST date -> strictly reset to .01
-  const nextPatch = highestToday ? highestToday.patch + 1 : 1;
-  const paddedPatch = String(nextPatch).padStart(2, '0');
-  const releaseVersion = `V${dateStr}.${paddedPatch}`;
-  const buildId = `${releaseVersion}-${sourceHash.slice(0, 8)}`;
+  const buildId = `${versionStr}-${sourceHash.slice(0, 8)}`;
   const buildTime = new Date().toISOString();
 
   const info: VersionFileInfo = {
-    version: releaseVersion,
-    releaseDate: dateStr,
-    patch: nextPatch,
+    version: versionStr,
+    releaseDate,
+    patch: 0,
     buildId,
     buildTime,
     sourceHash,
@@ -293,7 +246,7 @@ const ensureVersionFile = async (isBuild: boolean): Promise<VersionFileInfo> => 
   } catch (err) {
     console.debug('[Vite] Could not write public/version.json:', err);
   }
-  await saveRemoteVersionCounter(info);
+  await saveRemoteVersionCounter(info).catch(() => {});
   return info;
 };
 

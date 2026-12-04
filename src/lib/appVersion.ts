@@ -24,28 +24,35 @@ export function parseReleaseVersion(rawVersion?: string | null): ParsedReleaseVe
   if (!rawVersion) return null;
   const match = String(rawVersion)
     .trim()
-    .match(/^V?(\d{4})\.(\d{2})\.(\d{2})(?:\.(\d+))?$/i);
+    .match(/^V?(\d{4})\.(\d{2})\.(\d{2})(?:\.(\d{4})|\.(\d+))?$/i);
   if (!match) return null;
 
   const year = parseInt(match[1], 10);
   const month = parseInt(match[2], 10);
   const day = parseInt(match[3], 10);
-  const patch = match[4] ? parseInt(match[4], 10) : 0;
+  const timePart = match[4]; // e.g. "0403"
+  const patchPart = match[5]; // e.g. "02"
 
-  if (![year, month, day, patch].every((n) => Number.isFinite(n))) {
+  if (![year, month, day].every((n) => Number.isFinite(n))) {
     return null;
   }
 
   const paddedMonth = String(month).padStart(2, '0');
   const paddedDay = String(day).padStart(2, '0');
-  const paddedPatch = String(patch > 0 ? patch : 1).padStart(2, '0');
+
+  let formatted = `V${year}.${paddedMonth}.${paddedDay}`;
+  if (timePart) {
+    formatted += `.${timePart}`;
+  } else if (patchPart) {
+    formatted += `.${String(parseInt(patchPart, 10)).padStart(2, '0')}`;
+  }
 
   return {
     year,
     month,
     day,
-    patch,
-    formatted: `V${year}.${paddedMonth}.${paddedDay}.${paddedPatch}`,
+    patch: patchPart ? parseInt(patchPart, 10) : 0,
+    formatted,
   };
 }
 
@@ -63,13 +70,8 @@ export function compareReleaseVersions(versionA?: string | null, versionB?: stri
   if (a && !b) return 1;
   if (!a && b) return -1;
 
-  const tupleA = [a!.year, a!.month, a!.day, a!.patch];
-  const tupleB = [b!.year, b!.month, b!.day, b!.patch];
-
-  for (let i = 0; i < 4; i++) {
-    if (tupleA[i] !== tupleB[i]) {
-      return tupleA[i] > tupleB[i] ? 1 : -1;
-    }
+  if (a!.formatted !== b!.formatted) {
+    return a!.formatted.localeCompare(b!.formatted);
   }
   return 0;
 }
@@ -86,8 +88,7 @@ export function normalizeReleaseVersion(rawVersion?: string | null, fallbackDate
   if (parsed) {
     return parsed.formatted;
   }
-  const datePart = fallbackDate && /^\d{4}\.\d{2}\.\d{2}$/.test(fallbackDate) ? fallbackDate : '2026.11.14';
-  return `V${datePart}.01`;
+  return rawVersion ? String(rawVersion).trim() : 'V2026.12.05.0403';
 }
 
 export const getBuildDate = (): string => {
@@ -97,18 +98,17 @@ export const getBuildDate = (): string => {
   if (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_BUILD_DATE) {
     return (import.meta as any).env.VITE_APP_BUILD_DATE;
   }
-  return '2026.11.14';
+  return '2026.12.05';
 };
 
 export const getAppReleaseVersion = (): string => {
   if (typeof __APP_RELEASE_VERSION__ !== 'undefined' && __APP_RELEASE_VERSION__) {
-    return normalizeReleaseVersion(__APP_RELEASE_VERSION__, getBuildDate());
+    return __APP_RELEASE_VERSION__;
   }
   if (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_RELEASE_VERSION) {
-    return normalizeReleaseVersion((import.meta as any).env.VITE_APP_RELEASE_VERSION, getBuildDate());
+    return (import.meta as any).env.VITE_APP_RELEASE_VERSION;
   }
-  const patchNum = typeof __APP_PATCH_NUMBER__ !== 'undefined' && __APP_PATCH_NUMBER__ ? __APP_PATCH_NUMBER__ : 1;
-  return `V${getBuildDate()}.${String(patchNum).padStart(2, '0')}`;
+  return 'V2026.12.05.0403';
 };
 
 export const getBuildId = (): string => {
