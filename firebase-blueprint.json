@@ -110,6 +110,20 @@
         "serverFilename": { "type": "string" }
       },
       "required": ["id", "backupType", "createdAt", "createdAtIso", "createdBy", "version", "summary", "payload"]
+    },
+    "NeisMealConfig": {
+      "title": "NeisMealConfig",
+      "description": "NEIS Open API configuration for monthly school meal fetching",
+      "type": "object",
+      "properties": {
+        "officeCode": { "type": "string" },
+        "schoolCode": { "type": "string" },
+        "schoolName": { "type": "string" },
+        "apiKey": { "type": "string" },
+        "configured": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["officeCode", "schoolCode"]
     }
   },
   "firestore": {
@@ -124,6 +138,12 @@
         "$ref": "#/entities/Meal"
       },
       "description": "Stores monthly school lunch menu records."
+    },
+    "admin/neisMealConfig": {
+      "schema": {
+        "$ref": "#/entities/NeisMealConfig"
+      },
+      "description": "Stores NEIS Open API school and key settings for meal imports."
     },
     "scheduleAlerts/{alertId}": {
       "schema": {

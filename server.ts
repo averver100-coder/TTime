@@ -1972,6 +1972,187 @@ app.post('/api/sync-meals', async (req, res) => {
 });
 
 // ==========================================
+// NEIS Open API Proxy (mealServiceDietInfo & schoolInfo)
+// ==========================================
+const NEIS_BASE_HOST = 'https://open.neis.go.kr';
+
+app.get('/api/neis/school-search', async (req, res) => {
+  try {
+    const schoolName = String(req.query.q || '').trim();
+    const officeCode = String(req.query.officeCode || '').trim().toUpperCase();
+
+    if (!schoolName || schoolName.length < 2 || schoolName.length > 50) {
+      return res.status(400).json({ error: '학교명을 2자 이상 입력해 주세요.' });
+    }
+    if (officeCode && !/^[A-Z]\d{2}$/.test(officeCode)) {
+      return res.status(400).json({ error: '유효한 시도교육청 코드가 아닙니다.' });
+    }
+
+    const url = new URL('/hub/schoolInfo', NEIS_BASE_HOST);
+    url.searchParams.set('Type', 'json');
+    url.searchParams.set('pIndex', '1');
+    url.searchParams.set('pSize', '10');
+    url.searchParams.set('SCHUL_NM', schoolName);
+    if (officeCode) {
+      url.searchParams.set('ATPT_OFCDC_SC_CODE', officeCode);
+    }
+    const serverKey = (process.env.NEIS_API_KEY || '').trim();
+    if (serverKey) {
+      url.searchParams.set('KEY', serverKey);
+    }
+
+    const upstream = await fetch(url.toString(), {
+      method: 'GET',
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!upstream.ok) {
+      return res.status(502).json({ error: `NEIS 서버 응답 오류 (HTTP ${upstream.status})` });
+    }
+
+    const data: any = await upstream.json();
+    const rows = Array.isArray(data?.schoolInfo?.[1]?.row) ? data.schoolInfo[1].row : [];
+    const schools = rows.map((r: any) => ({
+      officeCode: String(r.ATPT_OFCDC_SC_CODE || ''),
+      officeName: String(r.ATPT_OFCDC_SC_NM || ''),
+      schoolCode: String(r.SD_SCHUL_CODE || ''),
+      schoolName: String(r.SCHUL_NM || ''),
+      address: String(r.ORG_RDNMA || ''),
+    }));
+
+    return res.json({ success: true, schools });
+  } catch (err: any) {
+    console.error('[NEIS] School search proxy error:', err?.message || err);
+    return res.status(500).json({ error: 'NEIS 학교 검색 중 오류가 발생했습니다.' });
+  }
+});
+
+app.post('/api/neis/meals', async (req, res) => {
+  try {
+    const officeCode = String(req.body?.officeCode || '').trim().toUpperCase();
+    const schoolCode = String(req.body?.schoolCode || '').trim();
+    const year = Number(req.body?.year);
+    const month = Number(req.body?.month);
+    const bodyApiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+
+    if (!/^[A-Z]\d{2}$/.test(officeCode)) {
+      return res.status(400).json({ error: '올바른 시도교육청 코드(예: B10)를 입력해 주세요.' });
+    }
+    if (!/^\d{5,10}$/.test(schoolCode)) {
+      return res.status(400).json({ error: '올바른 표준학교코드(숫자 7자리, 예: 7010916)를 입력해 주세요.' });
+    }
+    if (!Number.isInteger(year) || year < 2000 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) {
+      return res.status(400).json({ error: '올바른 조회 연·월 정보가 아닙니다.' });
+    }
+    if (bodyApiKey && !/^[A-Za-z0-9_-]{1,128}$/.test(bodyApiKey)) {
+      return res.status(400).json({ error: 'NEIS API 인증키 형식이 올바르지 않습니다.' });
+    }
+
+    const effectiveKey = bodyApiKey || (process.env.NEIS_API_KEY || '').trim();
+    const padMonth = String(month).padStart(2, '0');
+    const lastDay = new Date(year, month, 0).getDate();
+
+    const fetchRange = async (fromDay: number, toDay: number): Promise<{ rows: any[]; errorCode?: string; errorMessage?: string }> => {
+      const fromYmd = `${year}${padMonth}${String(fromDay).padStart(2, '0')}`;
+      const toYmd = `${year}${padMonth}${String(toDay).padStart(2, '0')}`;
+      const url = new URL('/hub/mealServiceDietInfo', NEIS_BASE_HOST);
+      url.searchParams.set('Type', 'json');
+      url.searchParams.set('pIndex', '1');
+      url.searchParams.set('pSize', effectiveKey ? '100' : '5');
+      url.searchParams.set('ATPT_OFCDC_SC_CODE', officeCode);
+      url.searchParams.set('SD_SCHUL_CODE', schoolCode);
+      url.searchParams.set('MMEAL_SC_CODE', '2'); // 중식
+      url.searchParams.set('MLSV_FROM_YMD', fromYmd);
+      url.searchParams.set('MLSV_TO_YMD', toYmd);
+      if (effectiveKey) {
+        url.searchParams.set('KEY', effectiveKey);
+      }
+
+      const upstream = await fetch(url.toString(), {
+        method: 'GET',
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!upstream.ok) {
+        throw new Error(`NEIS API 응답 오류 (HTTP ${upstream.status})`);
+      }
+
+      const data: any = await upstream.json();
+      if (data?.RESULT) {
+        const code = String(data.RESULT.CODE || '');
+        const message = String(data.RESULT.MESSAGE || '');
+        if (code === 'INFO-200') {
+          return { rows: [] };
+        }
+        return { rows: [], errorCode: code, errorMessage: message };
+      }
+
+      const rows = Array.isArray(data?.mealServiceDietInfo?.[1]?.row) ? data.mealServiceDietInfo[1].row : [];
+      return { rows };
+    };
+
+    let allRows: any[] = [];
+    if (effectiveKey) {
+      // With API key: single full-month request
+      const result = await fetchRange(1, lastDay);
+      if (result.errorCode) {
+        return res.status(400).json({
+          error: `NEIS API 오류 (${result.errorCode}): ${result.errorMessage || '인증키 또는 학교 코드를 확인해 주세요.'}`,
+        });
+      }
+      allRows = result.rows;
+    } else {
+      // Without API key (sample mode caps at 5 rows per request):
+      // Split month into 5-day calendar chunks (at most 5 lunch days per chunk) to retrieve the entire month cleanly
+      const ranges: Array<[number, number]> = [];
+      for (let start = 1; start <= lastDay; start += 5) {
+        ranges.push([start, Math.min(start + 4, lastDay)]);
+      }
+      const chunkResults = await Promise.all(ranges.map(([s, e]) => fetchRange(s, e)));
+      const fatalChunk = chunkResults.find(r => r.errorCode);
+      if (fatalChunk) {
+        return res.status(400).json({
+          error: `NEIS API 오류 (${fatalChunk.errorCode}): ${fatalChunk.errorMessage || '학교 코드를 확인해 주세요.'}`,
+        });
+      }
+      allRows = chunkResults.flatMap(r => r.rows);
+    }
+
+    // Deduplicate by MLSV_YMD (preferring 중식 MMEAL_SC_CODE === '2')
+    const byDate = new Map<string, any>();
+    for (const row of allRows) {
+      const ymd = String(row?.MLSV_YMD || '').trim();
+      if (!/^\d{8}$/.test(ymd)) continue;
+      if (!byDate.has(ymd) || String(row?.MMEAL_SC_CODE) === '2') {
+        byDate.set(ymd, row);
+      }
+    }
+
+    const sortedRows = Array.from(byDate.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, row]) => ({
+        MLSV_YMD: String(row.MLSV_YMD || ''),
+        MMEAL_SC_CODE: String(row.MMEAL_SC_CODE || '2'),
+        MMEAL_SC_NM: String(row.MMEAL_SC_NM || '중식'),
+        DDISH_NM: String(row.DDISH_NM || ''),
+        CAL_INFO: String(row.CAL_INFO || ''),
+        ORPLC_INFO: String(row.ORPLC_INFO || ''),
+        SCHUL_NM: String(row.SCHUL_NM || ''),
+      }));
+
+    return res.json({
+      success: true,
+      usedApiKey: Boolean(effectiveKey),
+      count: sortedRows.length,
+      rows: sortedRows,
+    });
+  } catch (err: any) {
+    console.error('[NEIS] Meal proxy error:', err?.message || err);
+    return res.status(502).json({ error: err?.message || 'NEIS 급식 정보를 불러오는 중 오류가 발생했습니다.' });
+  }
+});
+
+// ==========================================
 // Schedule Change & Free Period Push Alerts
 // ==========================================
 const ALERTS_FILE = path.join(process.cwd(), 'src', 'data', 'scheduleAlerts.json');

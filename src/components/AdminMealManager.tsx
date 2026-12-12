@@ -19,7 +19,11 @@ import {
   Sparkles,
   CheckCircle2,
   HelpCircle,
-  Flame
+  Flame,
+  Settings,
+  Search,
+  KeyRound,
+  Building2
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { MealDay, MealMonthRecord } from '../types/meal';
@@ -34,6 +38,17 @@ import {
   subscribeMealMonth,
   ensureCalories
 } from '../lib/mealStore';
+import {
+  NeisMealConfig,
+  NeisSchoolSearchResult,
+  EDUCATION_OFFICE_CODES,
+  DEFAULT_NEIS_MEAL_CONFIG,
+  getCachedNeisConfig,
+  fetchNeisConfig,
+  saveNeisConfig,
+  fetchMonthlyMealsFromNeis,
+  searchNeisSchools,
+} from '../lib/neisMealStore';
 import { getKSTDate } from '../lib/gateDutyStore';
 
 interface AdminMealManagerProps {
@@ -59,6 +74,22 @@ export const AdminMealManager: React.FC<AdminMealManagerProps> = ({ onMessage })
   // Text Direct Paste Modal State
   const [showTextPasteModal, setShowTextPasteModal] = useState<boolean>(false);
   const [pasteText, setPasteText] = useState<string>('');
+
+  // NEIS Open API State
+  const [neisConfig, setNeisConfig] = useState<NeisMealConfig>(() => getCachedNeisConfig());
+  const [neisLoading, setNeisLoading] = useState<boolean>(false);
+  const [neisStatusBanner, setNeisStatusBanner] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
+  const [showNeisSettingsModal, setShowNeisSettingsModal] = useState<boolean>(false);
+  const [neisFetchAfterSave, setNeisFetchAfterSave] = useState<boolean>(false);
+  const [neisFormOfficeCode, setNeisFormOfficeCode] = useState<string>(neisConfig.officeCode);
+  const [neisFormSchoolCode, setNeisFormSchoolCode] = useState<string>(neisConfig.schoolCode);
+  const [neisFormSchoolName, setNeisFormSchoolName] = useState<string>(neisConfig.schoolName);
+  const [neisFormApiKey, setNeisFormApiKey] = useState<string>(neisConfig.apiKey);
+  const [neisSavingConfig, setNeisSavingConfig] = useState<boolean>(false);
+  const [neisSearchQuery, setNeisSearchQuery] = useState<string>('');
+  const [neisSearchResults, setNeisSearchResults] = useState<NeisSchoolSearchResult[]>([]);
+  const [neisSearching, setNeisSearching] = useState<boolean>(false);
+  const [neisSearchError, setNeisSearchError] = useState<string | null>(null);
 
   // Force sync current month to Firestore Cloud (ttime.srider.kr)
   const handleSyncCurrentMonthToCloud = async () => {
@@ -135,6 +166,145 @@ export const AdminMealManager: React.FC<AdminMealManagerProps> = ({ onMessage })
       unsubscribe();
     };
   }, [yearMonthString]);
+
+  // Load synced NEIS configuration from Firestore (falls back to localStorage)
+  useEffect(() => {
+    let isMounted = true;
+    fetchNeisConfig()
+      .then((cfg) => {
+        if (!isMounted) return;
+        setNeisConfig(cfg);
+      })
+      .catch(() => {});
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const openNeisSettingsModal = (fetchAfterSave: boolean = false) => {
+    setNeisFormOfficeCode(neisConfig.officeCode || DEFAULT_NEIS_MEAL_CONFIG.officeCode);
+    setNeisFormSchoolCode(neisConfig.schoolCode || DEFAULT_NEIS_MEAL_CONFIG.schoolCode);
+    setNeisFormSchoolName(neisConfig.schoolName || DEFAULT_NEIS_MEAL_CONFIG.schoolName);
+    setNeisFormApiKey(neisConfig.apiKey || '');
+    setNeisSearchQuery('');
+    setNeisSearchResults([]);
+    setNeisSearchError(null);
+    setNeisFetchAfterSave(fetchAfterSave);
+    setShowNeisSettingsModal(true);
+  };
+
+  const executeNeisFetch = async (activeConfig: NeisMealConfig) => {
+    setNeisLoading(true);
+    setNeisStatusBanner(null);
+    try {
+      const existingMeals = record?.meals || [];
+      const result = await fetchMonthlyMealsFromNeis(selectedYear, selectedMonth, activeConfig, existingMeals);
+
+      if (result.fetchedDayCount === 0) {
+        const emptyMsg = `${selectedYear}년 ${selectedMonth}월은 NEIS에 등록된 중식 식단이 없습니다. (방학이거나 아직 게시되지 않은 월일 수 있습니다)`;
+        setNeisStatusBanner({ type: 'info', text: emptyMsg });
+        onMessage?.(emptyMsg);
+        return;
+      }
+
+      // Reflect immediately in the table
+      setRecord(result.record);
+
+      // Save to Firestore, server disk, and localStorage
+      const savedOk = await saveMealMonth(result.record);
+      const noteText =
+        result.preservedNoteCount > 0 ? ` · 기존 비고 ${result.preservedNoteCount}건 보존` : '';
+      const modeText = result.usedApiKey ? '인증키 조회' : '기본 한도 조회';
+
+      if (savedOk) {
+        setCloudSyncedTime(new Date().toLocaleTimeString('ko-KR'));
+        const okMsg = `NEIS(${activeConfig.schoolName || activeConfig.schoolCode})에서 ${selectedYear}년 ${selectedMonth}월 식단 ${result.fetchedDayCount}일치를 불러와 테이블 및 클라우드에 반영했습니다.${noteText} (${modeText})`;
+        setNeisStatusBanner({ type: 'success', text: okMsg });
+        onMessage?.(okMsg);
+      } else {
+        const warnMsg = `NEIS에서 ${selectedYear}년 ${selectedMonth}월 식단 ${result.fetchedDayCount}일치를 불러와 테이블에 반영했습니다.${noteText} (클라우드 반영은 상단 [클라우드 강제 동기화] 버튼을 눌러주세요.)`;
+        setNeisStatusBanner({ type: 'info', text: warnMsg });
+        onMessage?.(warnMsg);
+      }
+    } catch (err: any) {
+      const errMsg = err?.message || 'NEIS 식단을 불러오는 중 오류가 발생했습니다.';
+      setNeisStatusBanner({ type: 'error', text: errMsg });
+      onMessage?.(errMsg);
+    } finally {
+      setNeisLoading(false);
+    }
+  };
+
+  const handleNeisFetchClick = () => {
+    if (!neisConfig.configured || !neisConfig.officeCode || !neisConfig.schoolCode) {
+      openNeisSettingsModal(true);
+      return;
+    }
+    void executeNeisFetch(neisConfig);
+  };
+
+  const handleNeisSchoolSearch = async () => {
+    const q = neisSearchQuery.trim();
+    if (q.length < 2) {
+      setNeisSearchError('학교명을 2자 이상 입력해 주세요.');
+      return;
+    }
+    setNeisSearching(true);
+    setNeisSearchError(null);
+    try {
+      const schools = await searchNeisSchools(q, neisFormOfficeCode);
+      setNeisSearchResults(schools);
+      if (schools.length === 0) {
+        setNeisSearchError('검색 결과가 없습니다. 교육청 선택을 확인하거나 학교명을 다시 입력해 주세요.');
+      }
+    } catch (err: any) {
+      setNeisSearchError(err?.message || '학교 검색에 실패했습니다.');
+    } finally {
+      setNeisSearching(false);
+    }
+  };
+
+  const handleSaveNeisSettings = async (shouldFetchNow: boolean) => {
+    const officeCode = neisFormOfficeCode.trim().toUpperCase();
+    const schoolCode = neisFormSchoolCode.trim();
+    const schoolName = neisFormSchoolName.trim() || '상일미디어고등학교';
+    const apiKey = neisFormApiKey.trim();
+
+    if (!/^[A-Z]\d{2}$/.test(officeCode)) {
+      setNeisSearchError('시도교육청 코드를 올바르게 입력해 주세요. (예: 서울특별시교육청 B10)');
+      return;
+    }
+    if (!/^\d{5,10}$/.test(schoolCode)) {
+      setNeisSearchError('표준학교코드는 숫자 7자리로 입력해 주세요. (예: 상일미디어고등학교 7010916)');
+      return;
+    }
+
+    setNeisSavingConfig(true);
+    setNeisSearchError(null);
+    try {
+      const { saved, cloudSynced } = await saveNeisConfig({
+        officeCode,
+        schoolCode,
+        schoolName,
+        apiKey,
+        configured: true,
+      });
+      setNeisConfig(saved);
+      setShowNeisSettingsModal(false);
+
+      if (shouldFetchNow) {
+        await executeNeisFetch(saved);
+      } else {
+        const msg = cloudSynced
+          ? `NEIS 연동 설정(${saved.schoolName} / ${saved.officeCode}-${saved.schoolCode})이 로컬 및 클라우드에 저장되었습니다.`
+          : `NEIS 연동 설정(${saved.schoolName} / ${saved.officeCode}-${saved.schoolCode})이 브라우저에 저장되었습니다.`;
+        setNeisStatusBanner({ type: 'success', text: msg });
+        onMessage?.(msg);
+      }
+    } finally {
+      setNeisSavingConfig(false);
+    }
+  };
 
   const handlePrevMonth = () => {
     if (selectedMonth === 1) {
@@ -476,6 +646,34 @@ export const AdminMealManager: React.FC<AdminMealManagerProps> = ({ onMessage })
             <span>텍스트 직접 붙여넣기</span>
           </button>
 
+          {/* NEIS One-Click Meal Fetch + Settings Button Group */}
+          <div className="inline-flex items-stretch rounded-xl overflow-hidden border border-emerald-300 shadow-2xs">
+            <button
+              type="button"
+              onClick={handleNeisFetchClick}
+              disabled={neisLoading}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition cursor-pointer disabled:opacity-60"
+              title={`NEIS 교육정보 개방포털에서 ${selectedYear}년 ${selectedMonth}월 급식 식단과 열량을 원클릭으로 불러옵니다.`}
+            >
+              {neisLoading ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <span aria-hidden="true">🍱</span>
+              )}
+              <span>{neisLoading ? 'NEIS 불러오는 중...' : 'NEIS 식단 불러오기'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openNeisSettingsModal(false)}
+              disabled={neisLoading}
+              className="px-2 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-l border-emerald-300 transition cursor-pointer disabled:opacity-60"
+              title={`NEIS 연동 설정 (${neisConfig.schoolName || neisConfig.schoolCode} · ${neisConfig.officeCode})`}
+              aria-label="NEIS 연동 설정"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={handleDownloadTemplate}
@@ -507,6 +705,40 @@ export const AdminMealManager: React.FC<AdminMealManagerProps> = ({ onMessage })
           </button>
         </div>
       </div>
+
+      {/* NEIS Fetch / Sync Status Banner */}
+      {neisStatusBanner && (
+        <div
+          className={`flex items-start justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
+            neisStatusBanner.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : neisStatusBanner.type === 'error'
+              ? 'bg-red-50 border-red-200 text-red-900'
+              : 'bg-blue-50 border-blue-200 text-blue-900'
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            {neisStatusBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  neisStatusBanner.type === 'error' ? 'text-red-600' : 'text-blue-600'
+                }`}
+              />
+            )}
+            <span className="font-medium leading-relaxed">{neisStatusBanner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setNeisStatusBanner(null)}
+            className="p-0.5 rounded hover:bg-black/5 shrink-0 cursor-pointer"
+            aria-label="알림 닫기"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Excel Upload Area (Collapsible / Banner) */}
       {showUploadArea && (
@@ -1066,6 +1298,224 @@ export const AdminMealManager: React.FC<AdminMealManagerProps> = ({ onMessage })
               >
                 <Sparkles className="w-4 h-4" />
                 <span>분석 및 미리보기</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* NEIS Open API Configuration Modal */}
+      {showNeisSettingsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] flex flex-col shadow-2xl border border-gray-100 overflow-hidden">
+            {/* Modal Header */}
+            <div className="p-5 border-b border-gray-100 flex items-center justify-between bg-emerald-50/70">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-emerald-600 text-white rounded-xl shadow-xs">
+                  <Building2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-gray-900">
+                    NEIS 급식 Open API 설정
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    최초 1회 저장하면 브라우저와 클라우드에 동기화되어 원클릭으로 식단을 불러옵니다.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNeisSettingsModal(false)}
+                className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-100 cursor-pointer"
+                aria-label="닫기"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto space-y-4 flex-1">
+              {/* Quick School Code Search */}
+              <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-2">
+                <label className="block text-xs font-bold text-gray-700">
+                  학교명으로 표준학교코드 자동 조회 (선택)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={neisSearchQuery}
+                    onChange={e => setNeisSearchQuery(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleNeisSchoolSearch();
+                      }
+                    }}
+                    placeholder="예: 상일미디어고등학교"
+                    className="flex-1 text-xs px-3 py-2 rounded-lg border border-gray-300 bg-white focus:border-emerald-500 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleNeisSchoolSearch()}
+                    disabled={neisSearching}
+                    className="flex items-center gap-1 px-3 py-2 bg-gray-800 hover:bg-gray-900 text-white rounded-lg text-xs font-bold transition cursor-pointer disabled:opacity-60"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>{neisSearching ? '검색중' : '검색'}</span>
+                  </button>
+                </div>
+
+                {neisSearchResults.length > 0 && (
+                  <div className="max-h-36 overflow-y-auto divide-y divide-gray-100 bg-white rounded-lg border border-gray-200">
+                    {neisSearchResults.map((school) => (
+                      <button
+                        key={`${school.officeCode}-${school.schoolCode}`}
+                        type="button"
+                        onClick={() => {
+                          setNeisFormOfficeCode(school.officeCode);
+                          setNeisFormSchoolCode(school.schoolCode);
+                          setNeisFormSchoolName(school.schoolName);
+                          setNeisSearchResults([]);
+                          setNeisSearchError(null);
+                        }}
+                        className="w-full text-left px-3 py-2 hover:bg-emerald-50 transition flex items-center justify-between gap-2 cursor-pointer"
+                      >
+                        <div>
+                          <div className="text-xs font-bold text-gray-900">{school.schoolName}</div>
+                          <div className="text-[11px] text-gray-500">
+                            {school.officeName} ({school.officeCode}) · {school.address}
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-mono font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded shrink-0">
+                          {school.schoolCode}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Education Office Code */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    시도교육청 코드 <span className="text-red-500">*</span>
+                  </label>
+                  <select
+                    value={neisFormOfficeCode}
+                    onChange={e => setNeisFormOfficeCode(e.target.value)}
+                    className="w-full text-xs px-3 py-2 rounded-xl border border-gray-300 bg-white focus:border-emerald-500 outline-none"
+                  >
+                    {EDUCATION_OFFICE_CODES.map((office) => (
+                      <option key={office.code} value={office.code}>
+                        {office.name} ({office.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    표준학교코드 <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={neisFormSchoolCode}
+                    onChange={e => setNeisFormSchoolCode(e.target.value)}
+                    placeholder="예: 7010916"
+                    className="w-full text-xs font-mono px-3 py-2 rounded-xl border border-gray-300 bg-white focus:border-emerald-500 outline-none"
+                  />
+                  <p className="text-[11px] text-gray-400 mt-1">
+                    상일미디어고등학교 기본값: <strong className="text-gray-600">7010916</strong>
+                  </p>
+                </div>
+              </div>
+
+              {/* School Name Display */}
+              <div>
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  학교명 표시
+                </label>
+                <input
+                  type="text"
+                  value={neisFormSchoolName}
+                  onChange={e => setNeisFormSchoolName(e.target.value)}
+                  placeholder="상일미디어고등학교"
+                  className="w-full text-xs px-3 py-2 rounded-xl border border-gray-300 bg-white focus:border-emerald-500 outline-none"
+                />
+              </div>
+
+              {/* Optional NEIS API Key */}
+              <div>
+                <label className="flex items-center justify-between text-xs font-bold text-gray-700 mb-1">
+                  <span className="flex items-center gap-1">
+                    <KeyRound className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>NEIS Open API 인증키 (선택)</span>
+                  </span>
+                  <span className="text-[10px] font-medium text-gray-400">미입력 시 기본 한도 호출</span>
+                </label>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={neisFormApiKey}
+                  onChange={e => setNeisFormApiKey(e.target.value)}
+                  placeholder="나이스 교육정보 개방포털 인증키 입력 (비워두어도 호출 가능)"
+                  className="w-full text-xs font-mono px-3 py-2 rounded-xl border border-gray-300 bg-white focus:border-emerald-500 outline-none"
+                />
+                <p className="text-[11px] text-gray-500 mt-1.5 leading-relaxed">
+                  인증키를 입력하지 않아도 1일~말일 중식 식단을 자동으로 분할 조회합니다. 인증키를 등록하면 단일 요청으로 더욱 빠르게 조회할 수 있습니다.
+                </p>
+              </div>
+
+              {neisSearchError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{neisSearchError}</span>
+                </div>
+              )}
+
+              <div className="p-3 bg-emerald-50/70 border border-emerald-200/80 rounded-xl text-[11px] text-emerald-900 space-y-1">
+                <p className="font-bold">자동 정제 및 보존 규칙</p>
+                <ul className="list-disc pl-4 space-y-0.5 text-emerald-800">
+                  <li>메뉴 뒤 알레르기 번호(예: <code className="font-mono">(1.5.6.15)</code>) 및 특수기호 자동 제거</li>
+                  <li>열량(<code className="font-mono">CAL_INFO</code>)에서 숫자만 추출해 <code className="font-mono">kcal</code> 배지로 표시</li>
+                  <li>이미 입력된 날짜별 <strong>비고(기말고사 등)</strong>는 덮어쓰지 않고 그대로 유지</li>
+                </ul>
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="p-4 border-t border-gray-100 bg-gray-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowNeisSettingsModal(false)}
+                className="px-4 py-2 bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-xl text-xs font-semibold transition cursor-pointer"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveNeisSettings(false)}
+                disabled={neisSavingConfig}
+                className="flex items-center gap-1.5 px-4 py-2 bg-gray-800 hover:bg-gray-900 text-white rounded-xl text-xs font-bold transition cursor-pointer disabled:opacity-60"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>설정만 저장</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveNeisSettings(true)}
+                disabled={neisSavingConfig}
+                className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-sm transition cursor-pointer disabled:opacity-60"
+              >
+                <Check className="w-4 h-4" />
+                <span>
+                  {neisSavingConfig
+                    ? '저장 중...'
+                    : neisFetchAfterSave
+                    ? `저장 후 ${selectedMonth}월 식단 불러오기`
+                    : `저장 및 ${selectedMonth}월 불러오기`}
+                </span>
               </button>
             </div>
           </div>
