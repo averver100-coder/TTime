@@ -11,7 +11,14 @@ import { createServer as createViteServer, createLogger } from 'vite';
 import { parseExcelTimetable } from './server/excelParser.js';
 
 import { initializeApp as initServerFirebase, getApps as getServerApps, getApp as getServerApp } from 'firebase/app';
-import { initializeFirestore as initServerFirestore, doc as serverDoc, setDoc as serverSetDoc, getDoc as serverGetDoc } from 'firebase/firestore';
+import {
+  initializeFirestore as initServerFirestore,
+  doc as serverDoc,
+  setDoc as serverSetDoc,
+  getDoc as serverGetDoc,
+  collection as serverCollection,
+  getDocs as serverGetDocs,
+} from 'firebase/firestore';
 
 const app = express();
 const PORT = 3000;
@@ -878,6 +885,7 @@ app.post('/api/teachers/single', async (req, res) => {
     await fsPromises.writeFile(filePath, JSON.stringify(currentTeachers, null, 2), 'utf-8');
 
     // 클라이언트 응답은 즉시 반환하고, 백업은 Throttle/Debounce 가드 하에 백그라운드 실행
+    invalidatePublicTimetableCache();
     triggerTeacherBackupAsync(currentTeachers, 'auto_edit_single', false);
 
     return res.json({ success: true, teacherCount: currentTeachers.length, teacher });
@@ -907,6 +915,7 @@ app.delete('/api/teachers/:name', (req, res) => {
 
     const filtered = currentTeachers.filter(t => t.name !== teacherName);
     fs.writeFileSync(filePath, JSON.stringify(filtered, null, 2), 'utf-8');
+    invalidatePublicTimetableCache();
     createTeacherBackup(filtered, `after_delete_${encodeURIComponent(teacherName).slice(0, 10)}`);
 
     return res.json({ success: true, teacherCount: filtered.length });
@@ -936,6 +945,7 @@ app.post('/api/teachers', (req, res) => {
 
     const sorted = [...teachers].sort((a, b) => a.name.localeCompare(b.name, 'ko'));
     fs.writeFileSync(filePath, JSON.stringify(sorted, null, 2), 'utf-8');
+    invalidatePublicTimetableCache();
     createTeacherBackup(sorted, `after_bulk_update`);
 
     return res.json({ success: true, teacherCount: sorted.length });
@@ -989,6 +999,7 @@ app.post('/api/classes', (req, res) => {
       String(a.classCode).localeCompare(String(b.classCode), 'ko', { numeric: true })
     );
     fs.writeFileSync(filePath, JSON.stringify(sorted, null, 2), 'utf-8');
+    invalidatePublicTimetableCache();
 
     return res.json({ success: true, classCount: sorted.length });
   } catch (err) {
@@ -1025,11 +1036,528 @@ app.post('/api/classes/single', (req, res) => {
       String(a.classCode).localeCompare(String(b.classCode), 'ko', { numeric: true })
     );
     fs.writeFileSync(filePath, JSON.stringify(currentClasses, null, 2), 'utf-8');
+    invalidatePublicTimetableCache(String(classItem.classCode));
 
     return res.json({ success: true, classCount: currentClasses.length, classItem });
   } catch (err) {
     console.error('Error upserting single class:', err);
     return res.status(500).json({ error: '학급 시간표 저장에 실패했습니다.' });
+  }
+});
+
+// ==========================================
+// Public Read-Only Timetable API (for 알림On / noti.srider.kr)
+// ==========================================
+type PublicWeekdayKey = 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri';
+
+interface PublicNormalizedClassId {
+  grade: number;
+  classNum: number;
+  classId: string;   // e.g. "1-1", "2-5", "3-11"
+  classCode: string; // e.g. "101", "205", "311"
+}
+
+interface PublicNormalizedDay {
+  dayKey: PublicWeekdayKey | null;
+  dayKo: '월' | '화' | '수' | '목' | '금' | '토' | '일';
+}
+
+interface PublicTeacherMeta {
+  name: string;
+  subject: string;
+  homeroom: string;
+  timetable: Record<string, Record<string, string>>;
+}
+
+interface PublicClassRecord {
+  classCode: string;
+  grade: number;
+  classNum: number;
+  timetable: Record<string, Record<string, string>>;
+}
+
+const PUBLIC_CLASS_CACHE_TTL_MS = 60 * 1000;       // 60 seconds per class
+const PUBLIC_TEACHERS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for teacher subject map
+const PUBLIC_FIRESTORE_TIMEOUT_MS = 3500;
+
+const publicClassCache = new Map<string, { data: PublicClassRecord | null; expiresAt: number }>();
+const publicClassInFlight = new Map<string, Promise<PublicClassRecord | null>>();
+
+let publicTeachersCache: { teachers: PublicTeacherMeta[]; expiresAt: number } | null = null;
+let publicTeachersInFlight: Promise<PublicTeacherMeta[]> | null = null;
+
+function invalidatePublicTimetableCache(classCode?: string) {
+  if (classCode) {
+    publicClassCache.delete(classCode);
+  } else {
+    publicClassCache.clear();
+  }
+  publicTeachersCache = null;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timeout`)), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function safeParseTimetableMap(raw: unknown): Record<string, Record<string, string>> {
+  if (!raw) return {};
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  if (typeof raw === 'object') {
+    return raw as Record<string, Record<string, string>>;
+  }
+  return {};
+}
+
+function normalizePublicClassId(raw: unknown): PublicNormalizedClassId | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32) return null;
+
+  const compact = trimmed.replace(/\s+/g, '');
+
+  // 1. "1-1", "2-5", "3-11", "1-01", "1-1반"
+  let match = compact.match(/^(\d)-0?(\d{1,2})반?$/);
+  // 2. "1학년1반", "1학년 1반", "1학년1", "3학년11반"
+  if (!match) {
+    match = compact.match(/^(\d)학년0?(\d{1,2})반?$/);
+  }
+  // 3. 3-digit classCode: "101", "205", "311", "101반"
+  if (!match) {
+    match = compact.match(/^(\d)(\d{2})반?$/);
+  }
+
+  if (!match) return null;
+
+  const grade = parseInt(match[1], 10);
+  const classNum = parseInt(match[2], 10);
+  if (!Number.isInteger(grade) || grade < 1 || grade > 6) return null;
+  if (!Number.isInteger(classNum) || classNum < 1 || classNum > 30) return null;
+
+  return {
+    grade,
+    classNum,
+    classId: `${grade}-${classNum}`,
+    classCode: `${grade}${String(classNum).padStart(2, '0')}`,
+  };
+}
+
+function getKstTodayNormalizedDay(): PublicNormalizedDay {
+  const weekdayShort = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Seoul',
+    weekday: 'short',
+  }).format(new Date());
+
+  switch (weekdayShort) {
+    case 'Mon': return { dayKey: 'Mon', dayKo: '월' };
+    case 'Tue': return { dayKey: 'Tue', dayKo: '화' };
+    case 'Wed': return { dayKey: 'Wed', dayKo: '수' };
+    case 'Thu': return { dayKey: 'Thu', dayKo: '목' };
+    case 'Fri': return { dayKey: 'Fri', dayKo: '금' };
+    case 'Sat': return { dayKey: null, dayKo: '토' };
+    default: return { dayKey: null, dayKo: '일' };
+  }
+}
+
+function normalizePublicDay(raw: unknown): PublicNormalizedDay | null {
+  if (raw === undefined || raw === null) {
+    return getKstTodayNormalizedDay();
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return getKstTodayNormalizedDay();
+  }
+  if (trimmed.length > 16) return null;
+
+  const lower = trimmed.toLowerCase();
+  if (lower === '월' || lower === '월요일' || lower === 'mon' || lower === 'monday') {
+    return { dayKey: 'Mon', dayKo: '월' };
+  }
+  if (lower === '화' || lower === '화요일' || lower === 'tue' || lower === 'tuesday') {
+    return { dayKey: 'Tue', dayKo: '화' };
+  }
+  if (lower === '수' || lower === '수요일' || lower === 'wed' || lower === 'wednesday') {
+    return { dayKey: 'Wed', dayKo: '수' };
+  }
+  if (lower === '목' || lower === '목요일' || lower === 'thu' || lower === 'thursday') {
+    return { dayKey: 'Thu', dayKo: '목' };
+  }
+  if (lower === '금' || lower === '금요일' || lower === 'fri' || lower === 'friday') {
+    return { dayKey: 'Fri', dayKo: '금' };
+  }
+  if (lower === '토' || lower === '토요일' || lower === 'sat' || lower === 'saturday') {
+    return { dayKey: null, dayKo: '토' };
+  }
+  if (lower === '일' || lower === '일요일' || lower === 'sun' || lower === 'sunday') {
+    return { dayKey: null, dayKo: '일' };
+  }
+
+  return null;
+}
+
+function loadLocalDefaultClasses(): PublicClassRecord[] {
+  try {
+    const filePath = path.join(process.cwd(), 'src', 'data', 'defaultClassTimetables.json');
+    if (!fs.existsSync(filePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((c: any) => c && typeof c.classCode === 'string')
+      .map((c: any) => ({
+        classCode: String(c.classCode),
+        grade: Number(c.grade) || parseInt(String(c.classCode).charAt(0), 10) || 1,
+        classNum: Number(c.classNum) || parseInt(String(c.classCode).substring(1), 10) || 1,
+        timetable: safeParseTimetableMap(c.timetable),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function loadLocalDefaultTeachers(): PublicTeacherMeta[] {
+  try {
+    const filePath = path.join(process.cwd(), 'src', 'data', 'defaultTeachers.json');
+    if (!fs.existsSync(filePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((t: any) => t && typeof t.name === 'string')
+      .map((t: any) => ({
+        name: String(t.name).trim(),
+        subject: typeof t.subject === 'string' ? t.subject.trim() : '',
+        homeroom: typeof t.homeroom === 'string' ? t.homeroom.trim() : '',
+        timetable: safeParseTimetableMap(t.timetable),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function fetchPublicClassRecord(classCode: string): Promise<PublicClassRecord | null> {
+  const now = Date.now();
+  const cached = publicClassCache.get(classCode);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
+  }
+
+  const existingReq = publicClassInFlight.get(classCode);
+  if (existingReq) {
+    return existingReq;
+  }
+
+  const promise = (async (): Promise<PublicClassRecord | null> => {
+    let record: PublicClassRecord | null = null;
+
+    // 1. Primary source: Firestore cloud database (classes/{classCode})
+    if (serverDb) {
+      try {
+        const snap = await withTimeout(
+          serverGetDoc(serverDoc(serverDb, 'classes', classCode)),
+          PUBLIC_FIRESTORE_TIMEOUT_MS,
+          'Firestore class read'
+        );
+        if (snap.exists()) {
+          const data = snap.data() as any;
+          const resolvedCode = String(data.classCode || snap.id);
+          record = {
+            classCode: resolvedCode,
+            grade: Number(data.grade) || parseInt(resolvedCode.charAt(0), 10) || 1,
+            classNum: Number(data.classNum) || parseInt(resolvedCode.substring(1), 10) || 1,
+            timetable: safeParseTimetableMap(data.timetable),
+          };
+        }
+      } catch (err: any) {
+        console.warn(`[PublicTimetable] Firestore class(${classCode}) read fallback:`, err?.message || err);
+      }
+    }
+
+    // 2. Fallback source: local disk defaultClassTimetables.json
+    if (!record) {
+      const localClasses = loadLocalDefaultClasses();
+      record = localClasses.find((c) => c.classCode === classCode) || null;
+    }
+
+    publicClassCache.set(classCode, {
+      data: record,
+      expiresAt: Date.now() + PUBLIC_CLASS_CACHE_TTL_MS,
+    });
+    return record;
+  })().finally(() => {
+    publicClassInFlight.delete(classCode);
+  });
+
+  publicClassInFlight.set(classCode, promise);
+  return promise;
+}
+
+async function fetchPublicTeachersList(): Promise<PublicTeacherMeta[]> {
+  const now = Date.now();
+  if (publicTeachersCache && publicTeachersCache.expiresAt > now) {
+    return publicTeachersCache.teachers;
+  }
+
+  if (publicTeachersInFlight) {
+    return publicTeachersInFlight;
+  }
+
+  const promise = (async (): Promise<PublicTeacherMeta[]> => {
+    const teacherMap = new Map<string, PublicTeacherMeta>();
+
+    // 1. Baseline from local disk
+    for (const t of loadLocalDefaultTeachers()) {
+      if (t.name) teacherMap.set(t.name, t);
+    }
+
+    // 2. Overlay live data from Firestore cloud database
+    if (serverDb) {
+      try {
+        const snap = await withTimeout(
+          serverGetDocs(serverCollection(serverDb, 'teachers')),
+          PUBLIC_FIRESTORE_TIMEOUT_MS,
+          'Firestore teachers read'
+        );
+        snap.forEach((docSnap) => {
+          const data = docSnap.data() as any;
+          const name = String(data.name || docSnap.id || '').trim();
+          if (!name) return;
+          const prev = teacherMap.get(name);
+          teacherMap.set(name, {
+            name,
+            subject: typeof data.subject === 'string' && data.subject.trim()
+              ? data.subject.trim()
+              : (prev?.subject || ''),
+            homeroom: typeof data.homeroom === 'string'
+              ? data.homeroom.trim()
+              : (prev?.homeroom || ''),
+            timetable: safeParseTimetableMap(data.timetable),
+          });
+        });
+      } catch (err: any) {
+        console.warn('[PublicTimetable] Firestore teachers read fallback:', err?.message || err);
+      }
+    }
+
+    const teachers = Array.from(teacherMap.values());
+    publicTeachersCache = {
+      teachers,
+      expiresAt: Date.now() + PUBLIC_TEACHERS_CACHE_TTL_MS,
+    };
+    return teachers;
+  })().finally(() => {
+    publicTeachersInFlight = null;
+  });
+
+  publicTeachersInFlight = promise;
+  return promise;
+}
+
+function teacherRoomMatchesClass(roomValue: string | undefined, cls: PublicNormalizedClassId): boolean {
+  if (!roomValue) return false;
+  const compact = String(roomValue).trim().replace(/\s+/g, '');
+  return (
+    compact === cls.classCode ||
+    compact === cls.classId ||
+    compact === `${cls.grade}학년${cls.classNum}반` ||
+    compact.includes(cls.classCode)
+  );
+}
+
+function resolvePeriodSubjectAndTeacher(
+  rawCell: string,
+  dayKey: PublicWeekdayKey,
+  periodNum: number,
+  cls: PublicNormalizedClassId,
+  teachers: PublicTeacherMeta[],
+  teacherByName: Map<string, PublicTeacherMeta>,
+  homeroomTeacher: PublicTeacherMeta | undefined
+): { subject: string; teacher: string } {
+  const cell = rawCell.trim();
+
+  // Friday 6th period is HR (학급자치활동) unless the teacher explicitly teaches a regular class then
+  if (dayKey === 'Fri' && periodNum === 6) {
+    if (cell.toUpperCase() === 'HR') {
+      return { subject: 'HR', teacher: homeroomTeacher?.name || '' };
+    }
+    const matchedTeacher = teacherByName.get(cell);
+    const teachesRegularClass = matchedTeacher
+      ? teacherRoomMatchesClass(matchedTeacher.timetable?.Fri?.[String(periodNum)], cls)
+      : false;
+    if (!teachesRegularClass) {
+      return { subject: 'HR', teacher: cell };
+    }
+  }
+
+  // Split possible co-teaching entries (e.g. "이선애, 김가영" or "김성주/이규현")
+  const tokens = cell
+    .split(/[,/·]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const subjects: string[] = [];
+  let matchedAnyTeacher = false;
+
+  for (const token of tokens) {
+    let matched: PublicTeacherMeta | undefined = teacherByName.get(token);
+
+    // Handle shared-name suffixes like "오유진" -> "오유진A" / "오유진B" using that slot's timetable
+    if (!matched) {
+      const prefixMatches = teachers.filter((t) => t.name.startsWith(token) && t.name.length <= token.length + 2);
+      if (prefixMatches.length > 0) {
+        matched =
+          prefixMatches.find((t) => teacherRoomMatchesClass(t.timetable?.[dayKey]?.[String(periodNum)], cls)) ||
+          prefixMatches[0];
+      }
+    }
+
+    // Handle trailing suffix in class cell like "유상원B" -> "유상원"
+    if (!matched && /[A-Za-z]$/.test(token)) {
+      matched = teacherByName.get(token.replace(/[A-Za-z]+$/, '').trim());
+    }
+
+    if (matched) {
+      matchedAnyTeacher = true;
+      if (matched.subject && !subjects.includes(matched.subject)) {
+        subjects.push(matched.subject);
+      }
+    }
+  }
+
+  if (matchedAnyTeacher) {
+    return {
+      subject: subjects.join(', '),
+      teacher: cell,
+    };
+  }
+
+  // Non-teacher literal label (e.g. "자습", "창체", "동아리")
+  return {
+    subject: cell,
+    teacher: '',
+  };
+}
+
+function setPublicTimetableCorsHeaders(res: express.Response) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Max-Age', '86400');
+}
+
+app.options('/api/public/timetable', (_req, res) => {
+  setPublicTimetableCorsHeaders(res);
+  return res.status(204).end();
+});
+
+app.get('/api/public/timetable', async (req, res) => {
+  setPublicTimetableCorsHeaders(res);
+  res.setHeader('Cache-Control', 'public, max-age=60');
+
+  try {
+    const normalizedClass = normalizePublicClassId(req.query.classId);
+    if (!normalizedClass) {
+      return res.status(400).json({
+        ok: false,
+        error: '유효한 학급 코드(classId)를 입력해 주세요. (예: 1-1, 2-5, 3-11, 1학년 1반)',
+      });
+    }
+
+    const normalizedDay = normalizePublicDay(req.query.day);
+    if (!normalizedDay) {
+      return res.status(400).json({
+        ok: false,
+        error: '유효한 요일(day)을 입력해 주세요. (월, 화, 수, 목, 금)',
+      });
+    }
+
+    // Weekend (Saturday / Sunday): return valid empty schedule
+    if (!normalizedDay.dayKey) {
+      return res.json({
+        ok: true,
+        classId: normalizedClass.classId,
+        day: normalizedDay.dayKo,
+        periods: [],
+      });
+    }
+
+    const [classRecord, teachers] = await Promise.all([
+      fetchPublicClassRecord(normalizedClass.classCode),
+      fetchPublicTeachersList(),
+    ]);
+
+    if (!classRecord) {
+      return res.status(404).json({
+        ok: false,
+        error: `${normalizedClass.classId} 학급의 시간표 정보를 찾을 수 없습니다.`,
+      });
+    }
+
+    const teacherByName = new Map<string, PublicTeacherMeta>();
+    for (const t of teachers) {
+      teacherByName.set(t.name, t);
+    }
+
+    const homeroomTeacher = teachers.find(
+      (t) =>
+        t.homeroom === normalizedClass.classCode ||
+        t.homeroom === normalizedClass.classId ||
+        t.homeroom === `${normalizedClass.grade}학년 ${normalizedClass.classNum}반`
+    );
+
+    const daySchedule = classRecord.timetable?.[normalizedDay.dayKey] || {};
+    const periodsList: Array<{ period: number; subject: string; teacher: string }> = [];
+
+    for (let p = 1; p <= 7; p++) {
+      const rawCell = String(daySchedule[String(p)] ?? daySchedule[p as unknown as string] ?? '').trim();
+      if (!rawCell) continue;
+
+      const { subject, teacher } = resolvePeriodSubjectAndTeacher(
+        rawCell,
+        normalizedDay.dayKey,
+        p,
+        normalizedClass,
+        teachers,
+        teacherByName,
+        homeroomTeacher
+      );
+
+      // Strict allowlist projection: only period, subject, teacher (no PII/metadata)
+      periodsList.push({
+        period: p,
+        subject,
+        teacher,
+      });
+    }
+
+    return res.json({
+      ok: true,
+      classId: normalizedClass.classId,
+      day: normalizedDay.dayKo,
+      periods: periodsList,
+    });
+  } catch (err: any) {
+    console.error('[PublicTimetable] Error serving timetable:', err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      error: '시간표 데이터를 조회하는 중 오류가 발생했습니다.',
+    });
   }
 });
 
