@@ -1176,16 +1176,14 @@ function getKstTodayNormalizedDay(): PublicNormalizedDay {
   }
 }
 
-function normalizePublicDay(raw: unknown): PublicNormalizedDay | null {
-  if (raw === undefined || raw === null) {
+function normalizePublicDay(raw: unknown): PublicNormalizedDay {
+  if (typeof raw !== 'string') {
     return getKstTodayNormalizedDay();
   }
-  if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed) {
+  if (!trimmed || trimmed.length > 16) {
     return getKstTodayNormalizedDay();
   }
-  if (trimmed.length > 16) return null;
 
   const lower = trimmed.toLowerCase();
   if (lower === '월' || lower === '월요일' || lower === 'mon' || lower === 'monday') {
@@ -1210,7 +1208,7 @@ function normalizePublicDay(raw: unknown): PublicNormalizedDay | null {
     return { dayKey: null, dayKo: '일' };
   }
 
-  return null;
+  return getKstTodayNormalizedDay();
 }
 
 function loadLocalDefaultClasses(): PublicClassRecord[] {
@@ -1480,12 +1478,6 @@ app.get('/api/public/timetable', async (req, res) => {
     }
 
     const normalizedDay = normalizePublicDay(req.query.day);
-    if (!normalizedDay) {
-      return res.status(400).json({
-        ok: false,
-        error: '유효한 요일(day)을 입력해 주세요. (월, 화, 수, 목, 금)',
-      });
-    }
 
     // Weekend (Saturday / Sunday): return valid empty schedule
     if (!normalizedDay.dayKey) {
