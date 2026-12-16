@@ -411,11 +411,16 @@ export function exportLunchDutyToExcel(record: LunchDutyMonthRecord, filename?: 
   record.duties.forEach(d => {
     const mPad = String(d.month).padStart(2, '0');
     const dPad = String(d.day).padStart(2, '0');
-    const dateLabel = `${d.month}월 ${dPad}일(${d.dayOfWeek || ''})`;
-    const g = d.generalTeacher || (d.teachers && d.teachers[0]) || '';
-    const g3 = d.grade3Teacher || (d.teachers && d.teachers[1]) || '';
-    const g2 = d.grade2Teacher || (d.teachers && d.teachers[2]) || '';
-    const g1 = d.grade1Teacher || (d.teachers && d.teachers[3]) || '';
+    const dateLabel = `${mPad}월 ${dPad}일(${d.dayOfWeek || ''})`;
+    const hasRoleFields =
+      d.generalTeacher !== undefined ||
+      d.grade3Teacher !== undefined ||
+      d.grade2Teacher !== undefined ||
+      d.grade1Teacher !== undefined;
+    const g = hasRoleFields ? (d.generalTeacher || '') : (d.teachers?.[0] || '');
+    const g3 = hasRoleFields ? (d.grade3Teacher || '') : (d.teachers?.[1] || '');
+    const g2 = hasRoleFields ? (d.grade2Teacher || '') : (d.teachers?.[2] || '');
+    const g1 = hasRoleFields ? (d.grade1Teacher || '') : (d.teachers?.[3] || '');
     rows.push([dateLabel, g, g3, g2, g1, d.note || '']);
   });
 
