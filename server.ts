@@ -1553,6 +1553,66 @@ app.get('/api/public/timetable', async (req, res) => {
   }
 });
 
+function normalizePublicHomeroom(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const normalized = normalizePublicClassId(trimmed);
+  return normalized ? normalized.classId : trimmed;
+}
+
+app.options('/api/public/teachers', (_req, res) => {
+  setPublicTimetableCorsHeaders(res);
+  return res.status(204).end();
+});
+
+app.get('/api/public/teachers', async (_req, res) => {
+  setPublicTimetableCorsHeaders(res);
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+
+  try {
+    const rawTeachers = await fetchPublicTeachersList();
+    const teacherMap = new Map<string, { name: string; subject: string; homeroom: string }>();
+
+    for (const t of rawTeachers) {
+      const name = String(t.name || '').trim();
+      if (!name) continue;
+      // Strict allowlist projection: only name, subject, homeroom (no timetable/PII/metadata)
+      teacherMap.set(name, {
+        name,
+        subject: typeof t.subject === 'string' ? t.subject.trim() : '',
+        homeroom: normalizePublicHomeroom(t.homeroom),
+      });
+    }
+
+    const teachers = Array.from(teacherMap.values()).sort((a, b) =>
+      a.name.localeCompare(b.name, 'ko-KR')
+    );
+
+    let updatedAt = new Date().toISOString();
+    try {
+      const defaultTeachersPath = path.join(process.cwd(), 'src/data/defaultTeachers.json');
+      if (fs.existsSync(defaultTeachersPath)) {
+        updatedAt = fs.statSync(defaultTeachersPath).mtime.toISOString();
+      }
+    } catch {
+      // Keep current timestamp fallback
+    }
+
+    return res.json({
+      updatedAt,
+      teachers,
+    });
+  } catch (err: any) {
+    console.error('[PublicTeachers] Error serving teachers:', err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      error: '교사 목록 데이터를 조회하는 중 오류가 발생했습니다.',
+    });
+  }
+});
+
 // ==========================================
 // srider.kr Subdomain SSO Session Endpoints
 // ==========================================

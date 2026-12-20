@@ -1,8 +1,8 @@
 {
-  "version": "V2026.12.16.1623",
-  "releaseDate": "2026.12.16",
+  "version": "V2026.12.20.1752",
+  "releaseDate": "2026.12.20",
   "patch": 0,
-  "buildId": "V2026.12.16.1623-45fccd3e",
-  "buildTime": "2026-12-16T07:23:25.914Z",
-  "sourceHash": "45fccd3eea0610e7"
+  "buildId": "V2026.12.20.1752-70be0c78",
+  "buildTime": "2026-12-20T08:52:30.821Z",
+  "sourceHash": "70be0c7849a7da35"
 }
