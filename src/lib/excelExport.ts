@@ -221,3 +221,78 @@ export function exportClassTimetablesToExcel(classes: any[], customFilename: str
   const filename = customFilename.endsWith('.xlsx') ? customFilename : `${customFilename}.xlsx`;
   XLSX.writeFile(wb, filename);
 }
+
+function getExcelDisplayWidth(value: string | number): number {
+  const str = String(value ?? '');
+  let width = 0;
+  for (const ch of str) {
+    // East Asian / Korean wide characters occupy roughly 2 width units in Excel
+    width += ch.charCodeAt(0) > 127 ? 2.1 : 1.1;
+  }
+  return Math.ceil(width);
+}
+
+function getKstDateString(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Seoul',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+}
+
+/**
+ * Export currently displayed/filtered teachers directory list to Excel (.xlsx)
+ */
+export function exportTeacherDirectoryToExcel(
+  teachers: Teacher[],
+  getTotalPeriods: (teacher: Teacher) => number
+): string {
+  const wb = XLSX.utils.book_new();
+  const headers = ['순번', '선생님 성함', '담당 과목', '담임 학급', '수업 시수'];
+  const rows: (string | number)[][] = [headers];
+
+  teachers.forEach((t, idx) => {
+    const totalPeriods = getTotalPeriods(t);
+    const homeroomRaw = (t.homeroom || '').trim();
+    const homeroomText = homeroomRaw
+      ? (homeroomRaw.endsWith('반') ? homeroomRaw : `${homeroomRaw}반`)
+      : '담임 없음';
+    const periodsText = totalPeriods > 0 ? `주 ${totalPeriods}시간` : '미입력';
+
+    rows.push([
+      idx + 1,
+      (t.name || '').trim(),
+      (t.subject || '').trim(),
+      homeroomText,
+      periodsText,
+    ]);
+  });
+
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  const minWidths = [8, 16, 22, 14, 14];
+  const colWidths = minWidths.map((minW, colIdx) => {
+    let maxW = minW;
+    for (const row of rows) {
+      const cellW = getExcelDisplayWidth(row[colIdx] ?? '') + 4;
+      if (cellW > maxW) maxW = cellW;
+    }
+    return { wch: Math.min(maxW, 44) };
+  });
+  ws['!cols'] = colWidths;
+
+  XLSX.utils.book_append_sheet(wb, ws, '선생님목록');
+
+  const dateStr = getKstDateString();
+  const filename = `쌤타임_교직원목록_${dateStr}.xlsx`;
+  XLSX.writeFile(wb, filename);
+  return filename;
+}
+

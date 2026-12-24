@@ -4,7 +4,7 @@ import {
   Upload, Trash2, ArrowLeft, Eye, EyeOff, KeyRound, UserPlus, Edit3, X, Check, 
   User, Crown, Shield, LogOut, Search, Download, RotateCcw, ShieldCheck, History, 
   FileDown, FileSpreadsheet, GraduationCap, CalendarDays, Users, Save, CheckCircle, Bell, BellOff,
-  Mail, ArrowRight, AlertCircle, UserCheck, Smartphone, Globe, ExternalLink, RefreshCw, Copy, Database
+  Mail, ArrowRight, AlertCircle, UserCheck, Smartphone, Globe, ExternalLink, RefreshCw, Copy, Database, Printer
 } from 'lucide-react';
 import { SchoolLogo } from '../components/SchoolLogo';
 import { PWAInstallButton } from '../components/PWAInstallButton';
@@ -26,7 +26,7 @@ import {
   resetAndUploadClassTimetables, getDefaultClassTimetables 
 } from '../lib/store';
 import { backupData } from '../lib/backupStore';
-import { exportTimetableToExcel, exportClassTimetablesToExcel } from '../lib/excelExport';
+import { exportTimetableToExcel, exportClassTimetablesToExcel, exportTeacherDirectoryToExcel } from '../lib/excelExport';
 import { parseClassTimetableExcel } from '../lib/excelClassParser';
 import { AdminUser } from '../types/auth';
 import { 
@@ -92,6 +92,7 @@ export const Admin: React.FC = () => {
 
   const [copiedDomain, setCopiedDomain] = useState(false);
   const [isCreatingTopSnapshot, setIsCreatingTopSnapshot] = useState(false);
+  const [printTimestamp, setPrintTimestamp] = useState<string>('');
 
   // Auto-restore session from storage & check srider.kr cross-subdomain SSO & Google OAuth redirect
   useEffect(() => {
@@ -639,6 +640,50 @@ export const Admin: React.FC = () => {
     }
   };
 
+  const formatKstPrintDateTime = (date: Date = new Date()): string => {
+    try {
+      return new Intl.DateTimeFormat('ko-KR', {
+        timeZone: 'Asia/Seoul',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(date);
+    } catch {
+      return date.toLocaleString('ko-KR');
+    }
+  };
+
+  const handleExportTeacherDirectoryExcel = () => {
+    if (filteredTeachers.length === 0) {
+      setMessage('내보낼 선생님 목록이 없습니다.');
+      return;
+    }
+    try {
+      const filename = exportTeacherDirectoryToExcel(filteredTeachers, getTeacherTotalPeriods);
+      const filterNote = teacherSearchTerm.trim() ? ` ('${teacherSearchTerm.trim()}' 검색 결과)` : '';
+      setMessage(`총 ${filteredTeachers.length}명의 선생님 목록${filterNote}이 "${filename}" 파일로 다운로드되었습니다.`);
+    } catch (err) {
+      console.error('Teacher directory Excel export failed:', err);
+      setMessage('선생님 목록 엑셀 내보내기 중 오류가 발생했습니다.');
+    }
+  };
+
+  const handlePrintTeacherDirectory = () => {
+    if (filteredTeachers.length === 0) {
+      setMessage('인쇄할 선생님 목록이 없습니다.');
+      return;
+    }
+    setPrintTimestamp(formatKstPrintDateTime());
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        window.print();
+      }, 60);
+    });
+  };
+
   const handleDownloadJsonBackup = () => {
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(teachers, null, 2));
     const downloadAnchor = document.createElement('a');
@@ -989,9 +1034,9 @@ export const Admin: React.FC = () => {
   const todayDay = getDayFromIndex(new Date().getDay());
 
   return (
-    <div className="min-h-screen bg-gray-50 p-4">
-      <div className="max-w-5xl mx-auto">
-        <div className="flex items-center justify-between gap-4 mb-6 flex-wrap">
+    <div className="min-h-screen bg-gray-50 p-4 print:min-h-0 print:bg-white print:p-0">
+      <div className="max-w-5xl mx-auto print:max-w-none">
+        <div className="flex items-center justify-between gap-4 mb-6 flex-wrap print:hidden">
           <div className="flex items-center gap-3">
             <button onClick={() => navigate('/')} className="p-2 hover:bg-gray-200 rounded-full transition cursor-pointer" title="메인으로">
               <ArrowLeft className="w-6 h-6 text-gray-600" />
@@ -1097,7 +1142,7 @@ export const Admin: React.FC = () => {
         </div>
 
         {/* Admin Navigation Tabs (5-tab responsive layout, zero horizontal scroll) */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-1.5 p-1.5 bg-gray-200/80 rounded-2xl mb-6 shadow-inner">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-1.5 p-1.5 bg-gray-200/80 rounded-2xl mb-6 shadow-inner print:hidden">
           <button
             type="button"
             onClick={() => setAdminTab('classes')}
@@ -1178,7 +1223,7 @@ export const Admin: React.FC = () => {
         </div>
 
         {message && (
-          <div className={`p-4 rounded-xl mb-6 shadow-xs border ${
+          <div className={`p-4 rounded-xl mb-6 shadow-xs border print:hidden ${
             message.includes('오류') || message.includes('잘못된') || message.includes('실패')
               ? 'bg-red-50 text-red-700 border-red-200' 
               : 'bg-green-50 text-green-800 border-green-200'
@@ -1463,9 +1508,9 @@ export const Admin: React.FC = () => {
 
         {/* TAB 2: 선생님 시간표 관리 (엑셀/PDF 업로드, 다운로드, 편집) */}
         {adminTab === 'teachers' && (
-          <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 space-y-8">
+          <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 space-y-8 print:p-0 print:rounded-none print:shadow-none print:border-0 print:space-y-0">
             {/* Upload Section */}
-            <section>
+            <section className="print:hidden">
               <h2 className="text-lg font-semibold mb-2 text-gray-800">새 학기 시간표 일괄 업로드 (엑셀 / PDF)</h2>
             <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 mb-4 text-xs text-blue-900 leading-relaxed">
               <strong>💡 엑셀(.xlsx, .xls, .csv) 업로드 강력 권장</strong><br />
@@ -1490,7 +1535,7 @@ export const Admin: React.FC = () => {
           </section>
 
           {/* Data Protection & Backup Section */}
-          <section className="bg-gradient-to-br from-emerald-50/70 via-teal-50/40 to-blue-50/50 border border-emerald-200/80 rounded-2xl p-4 sm:p-5 shadow-2xs">
+          <section className="bg-gradient-to-br from-emerald-50/70 via-teal-50/40 to-blue-50/50 border border-emerald-200/80 rounded-2xl p-4 sm:p-5 shadow-2xs print:hidden">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 bg-emerald-100 text-emerald-700 rounded-xl flex items-center justify-center shrink-0 shadow-2xs">
@@ -1558,32 +1603,78 @@ export const Admin: React.FC = () => {
           </section>
 
           {/* Monthly Gate Duty Management & Excel Upload Section */}
-          <AdminGateDutyManager teachers={teachers} onMessage={setMessage} />
+          <div className="print:hidden">
+            <AdminGateDutyManager teachers={teachers} onMessage={setMessage} />
+          </div>
 
           {/* Monthly Lunch Duty Management & Excel Upload Section */}
-          <AdminLunchDutyManager onMessage={setMessage} />
+          <div className="print:hidden">
+            <AdminLunchDutyManager onMessage={setMessage} />
+          </div>
 
-          <hr className="border-gray-100" />
+          <hr className="border-gray-100 print:hidden" />
 
           {/* Individual Teacher Management Section */}
-          <section>
-            <div className="flex items-center justify-between mb-4 flex-wrap gap-3">
+          <section className="teacher-directory-print-section">
+            {/* Print-Only Header */}
+            <div className="hidden print:block mb-4 pb-3 border-b-2 border-slate-800">
+              <div className="flex items-end justify-between gap-4">
+                <div>
+                  <h1 className="text-xl font-extrabold text-slate-900 tracking-tight">
+                    쌤타임 선생님 관리 목록
+                  </h1>
+                  <p className="text-xs font-semibold text-slate-700 mt-1">
+                    {teacherSearchTerm.trim()
+                      ? `검색 결과 ${filteredTeachers.length}명 (전체 ${teachers.length}명 · 검색어: "${teacherSearchTerm.trim()}")`
+                      : `전체 ${filteredTeachers.length}명`}
+                  </p>
+                </div>
+                <div className="text-right text-[11px] text-slate-600 tabular-nums">
+                  출력 일시: {printTimestamp || formatKstPrintDateTime()}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between mb-4 flex-wrap gap-3 print:hidden">
               <div>
                 <h2 className="text-lg font-semibold text-gray-800">선생님 개별 관리 및 시간표 입력 수정</h2>
                 <p className="text-xs text-gray-500">선생님을 검색하여 시간표를 직접 입력/수정하거나 새 선생님을 등록할 수 있습니다.</p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowAddTeacherModal(true)}
-                className="flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-xl transition shadow-xs"
-              >
-                <UserPlus className="w-4 h-4" /> 새 선생님 추가
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportTeacherDirectoryExcel}
+                  disabled={filteredTeachers.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium rounded-xl transition shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                  title="현재 표시된 선생님 목록을 엑셀(.xlsx) 파일로 다운로드합니다"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>엑셀 내보내기</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePrintTeacherDirectory}
+                  disabled={filteredTeachers.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-700 hover:bg-slate-800 text-white text-sm font-medium rounded-xl transition shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                  title="현재 표시된 전체 선생님 목록을 A4 세로 형식으로 인쇄하거나 PDF로 저장합니다"
+                >
+                  <Printer className="w-4 h-4 shrink-0" />
+                  <span>PDF / 인쇄</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAddTeacherModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-xl transition shadow-xs cursor-pointer whitespace-nowrap"
+                >
+                  <UserPlus className="w-4 h-4 shrink-0" />
+                  <span>새 선생님 추가</span>
+                </button>
+              </div>
             </div>
 
             {/* Teacher Search Bar */}
             {teachers.length > 0 && (
-              <div className="mb-4 space-y-1.5">
+              <div className="mb-4 space-y-1.5 print:hidden">
                 <div className="relative flex items-center">
                   <Search className="w-4 h-4 text-gray-400 absolute left-3.5 pointer-events-none" />
                   <input
@@ -1656,31 +1747,37 @@ export const Admin: React.FC = () => {
                 </button>
               </div>
             ) : (
-              <div className="border border-gray-200 rounded-xl overflow-hidden max-h-96 overflow-y-auto">
-                <table className="w-full text-left border-collapse text-sm">
-                  <thead className="bg-gray-50 border-b border-gray-200 sticky top-0 z-10 shadow-2xs">
+              <div className="teacher-directory-table-wrap border border-gray-200 rounded-xl overflow-hidden max-h-96 overflow-y-auto print:border-slate-300 print:rounded-none">
+                <table className="teacher-directory-table w-full text-left border-collapse text-sm print:text-xs">
+                  <thead className="bg-gray-50 border-b border-gray-200 sticky top-0 z-10 shadow-2xs print:bg-slate-100 print:border-slate-300">
                     <tr>
-                      <th className="py-3 px-4 font-semibold text-gray-700">선생님 성함</th>
-                      <th className="py-3 px-4 font-semibold text-gray-700">담당 과목</th>
-                      <th className="py-3 px-4 font-semibold text-gray-700">담임 학급</th>
-                      <th className="py-3 px-4 font-semibold text-gray-700">수업 시수</th>
-                      <th className="py-3 px-4 font-semibold text-gray-700 text-right">관리</th>
+                      <th className="hidden print:table-cell py-2 px-2.5 font-semibold text-slate-700 text-center w-12">순번</th>
+                      <th className="py-3 px-4 print:py-2 print:px-3 font-semibold text-gray-700">선생님 성함</th>
+                      <th className="py-3 px-4 print:py-2 print:px-3 font-semibold text-gray-700">담당 과목</th>
+                      <th className="py-3 px-4 print:py-2 print:px-3 font-semibold text-gray-700">담임 학급</th>
+                      <th className="py-3 px-4 print:py-2 print:px-3 font-semibold text-gray-700">수업 시수</th>
+                      <th className="py-3 px-4 font-semibold text-gray-700 text-right print:hidden">관리</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-100 bg-white">
-                    {filteredTeachers.map((t) => {
+                  <tbody className="divide-y divide-gray-100 bg-white print:divide-slate-200">
+                    {filteredTeachers.map((t, idx) => {
                       const totalPeriods = getTeacherTotalPeriods(t);
                       return (
-                        <tr key={t.name} className="hover:bg-blue-50/40 transition group">
-                          <td className="py-3 px-4 font-medium text-gray-900 flex items-center gap-2.5">
-                            <div className="w-8 h-8 bg-blue-100 text-blue-700 rounded-full flex items-center justify-center font-bold text-xs shrink-0 group-hover:bg-blue-600 group-hover:text-white transition-colors">
-                              {t.name.charAt(0)}
-                            </div>
-                            <div>
-                              <div className="font-bold text-gray-900">{t.name}</div>
+                        <tr key={t.name} className="hover:bg-blue-50/40 transition group print:hover:bg-transparent">
+                          <td className="hidden print:table-cell py-2 px-2.5 text-center text-slate-500 font-medium tabular-nums">
+                            {idx + 1}
+                          </td>
+                          <td className="py-3 px-4 print:py-2 print:px-3 font-medium text-gray-900">
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-8 h-8 bg-blue-100 text-blue-700 rounded-full flex items-center justify-center font-bold text-xs shrink-0 group-hover:bg-blue-600 group-hover:text-white transition-colors print:hidden">
+                                {t.name.charAt(0)}
+                              </div>
+                              <div>
+                                <div className="font-bold text-gray-900">{t.name}</div>
+                              </div>
                             </div>
                           </td>
-                          <td className="py-3 px-4">
+                          <td className="py-3 px-4 print:py-2 print:px-3">
                             <input
                               type="text"
                               defaultValue={t.subject || ''}
@@ -1693,24 +1790,31 @@ export const Admin: React.FC = () => {
                                 }
                               }}
                               placeholder="과목 입력 (예: 수학)"
-                              className={`w-32 sm:w-36 px-2.5 py-1 text-xs rounded-lg outline-none focus:ring-2 focus:ring-emerald-500/30 transition placeholder:text-gray-400 ${
+                              className={`print:hidden w-32 sm:w-36 px-2.5 py-1 text-xs rounded-lg outline-none focus:ring-2 focus:ring-emerald-500/30 transition placeholder:text-gray-400 ${
                                 t.subject?.trim()
                                   ? 'font-bold bg-emerald-50 hover:bg-white focus:bg-white border border-emerald-200 focus:border-emerald-500 text-emerald-700'
                                   : 'font-medium bg-gray-50 hover:bg-white focus:bg-white border border-gray-300 focus:border-emerald-500 text-gray-800'
                               }`}
                               title="과목 입력 후 Enter 또는 포커스 이동 시 자동 저장됩니다"
                             />
+                            {t.subject?.trim() ? (
+                              <span className="hidden print:inline-flex items-center px-2 py-0.5 rounded-md text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                {t.subject.trim()}
+                              </span>
+                            ) : (
+                              <span className="hidden print:inline text-xs text-gray-400">미입력</span>
+                            )}
                           </td>
-                          <td className="py-3 px-4 text-gray-600">
+                          <td className="py-3 px-4 print:py-2 print:px-3 text-gray-600">
                             {t.homeroom ? (
                               <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-medium bg-gray-100 text-gray-800">
-                                {t.homeroom}반
+                                {t.homeroom.endsWith('반') ? t.homeroom : `${t.homeroom}반`}
                               </span>
                             ) : (
                               <span className="text-gray-400 text-xs">담임 없음</span>
                             )}
                           </td>
-                          <td className="py-3 px-4">
+                          <td className="py-3 px-4 print:py-2 print:px-3">
                             {totalPeriods > 0 ? (
                               <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-100">
                                 주 {totalPeriods}시간
@@ -1721,7 +1825,7 @@ export const Admin: React.FC = () => {
                               </span>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                          <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap print:hidden">
                             <button
                               type="button"
                               onClick={() => setEditingTeacher(JSON.parse(JSON.stringify(t)))}
@@ -2174,7 +2278,9 @@ export const Admin: React.FC = () => {
       />
 
       {/* Subtle Copyright Notice */}
-      <Footer />
+      <div className="print:hidden">
+        <Footer />
+      </div>
     </div>
   );
 };
